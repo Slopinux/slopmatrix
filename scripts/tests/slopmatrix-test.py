@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""Tests slopmatrix in a pseudo-terminal, with a small terminal that reads its output.
+
+usage: slopmatrix-test.py PROGRAM
+
+The terminal knows only the sequences that the Linux console and slopgfx's terminal know too,
+and refuses every other. It keeps every change of a cell, so the tests see how the rain moves,
+not only how it looks at one moment.
+"""
+import codecs
+from collections import namedtuple
+from concurrent.futures import ProcessPoolExecutor
+import fcntl
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+PROGRAM = Path(sys.argv[1]).resolve()
+NAME = PROGRAM.name
+GREEN, WHITE = 2, 7
+COLORS = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+DEADLINE = 20
+Cell = namedtuple("Cell", "ch color bold")
+BLANK = Cell(" ", 7, False)
+checks = failures = 0
+
+
+def check(name, condition, detail=""):
+    global checks, failures
+    checks += 1
+    if not condition:
+        failures += 1
+        print(f"{NAME}-test: FAIL: {name}: {detail}", file=sys.stderr)
+
+
+class Terminal:
+    SEQUENCE = re.compile(r"\x1b\[(\??)([0-9;]*)([A-Za-z])")
+
+    def __init__(self, rows, cols):
+        self.rows, self.cols = rows, cols
+        self.next_size = None
+        self.decoder = codecs.getincrementaldecoder("utf-8")()
+        self.text = ""
+        self.modes = {25: True, 1049: False}
+        self.color, self.bold = 7, False
+        self.changes = []  # (row, col, old cell, new cell)
+        self.clear()
+
+    def clear(self):
+        if self.next_size:
+            (self.rows, self.cols), self.next_size = self.next_size, None
+        self.grid = [[BLANK] * self.cols for _ in range(self.rows)]
+        self.row = self.col = 0
+
+    def feed(self, data):
+        self.text += self.decoder.decode(data)
+        while self.text:
+            if self.text[0] != "\x1b":
+                self.put(self.text[0])
+                self.text = self.text[1:]
+                continue
+            match = self.SEQUENCE.match(self.text)
+            if not match:
+                if len(self.text) > 20:
+                    raise ValueError(f"unknown sequence {self.text[:20]!r}")
+                return
+            self.text = self.text[match.end():]
+            self.control(match[1], [int(part or 0) for part in match[2].split(";")], match[3])
+
+    def control(self, private, args, letter):
+        if private and letter in "hl" and args[0] in self.modes:
+            self.modes[args[0]] = letter == "h"
+        elif letter == "H":
+            self.row = max(args[0], 1) - 1
+            self.col = max(args[1] if len(args) > 1 else 1, 1) - 1
+        elif letter == "J" and args == [2]:
+            self.clear()
+        elif letter == "m":
+            for arg in args:
+                if arg == 0:
+                    self.color, self.bold = 7, False
+                elif arg == 1:
+                    self.bold = True
+                elif 30 <= arg <= 37:
+                    self.color = arg - 30
+                else:
+                    raise ValueError(f"unknown colour {arg}")
+        else:
+            raise ValueError(f"unknown sequence {private}{args}{letter}")
+
+    def put(self, ch):
+        if self.next_size:
+            return  # this was sent before the program saw the new size
+        if ord(ch) < 32 or self.row >= self.rows or self.col >= self.cols:
+            raise ValueError(f"{ch!r} at {self.row},{self.col} of {self.rows}x{self.cols}")
+        new = BLANK if ch == " " else Cell(ch, self.color, self.bold)
+        self.changes.append((self.row, self.col, self.grid[self.row][self.col], new))
+        self.grid[self.row][self.col] = new
+        self.col += 1
+
+    def lit(self):
+        return [cell for row in self.grid for cell in row if cell.ch != " "]
+
+    def line(self, row):
+        return "".join(cell.ch for cell in self.grid[row])
+
+    def columns(self):
+        return ["".join(row[col].ch for row in self.grid) for col in range(0, self.cols, 2)]
+
+
+class Session:
+    """The program in a terminal of its own. With shell, a parent in the same session starts it
+    as a job, as a shell does: only such a program can be stopped with Ctrl-Z."""
+
+    def __init__(self, *args, rows=24, cols=80, shell=False):
+        self.screen = Terminal(rows or 24, cols or 80)
+        self.status = None
+        go, ready = os.pipe()
+        reports, report = os.pipe()
+        self.pid, self.master = pty.fork()
+        if self.pid == 0:
+            try:
+                os.close(ready)
+                os.read(go, 1)  # until the size is set
+                if shell:
+                    self.be_shell(report, args)
+                os.execv(PROGRAM, [NAME, *args])
+            finally:
+                os._exit(127)
+        os.close(go)
+        os.close(report)
+        self.reports = reports
+        self.resize(rows, cols, now=True)
+        self.before = termios.tcgetattr(self.master)
+        os.close(ready)
+
+    @staticmethod
+    def be_shell(report, args):
+        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        job = os.fork()
+        if job == 0:
+            os.setpgid(0, 0)
+            os.tcsetpgrp(0, os.getpid())
+            signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+            os.execv(PROGRAM, [NAME, *args])
+        while True:
+            _, status = os.waitpid(job, os.WUNTRACED)
+            os.write(report, b"stopped %d\n" % job if os.WIFSTOPPED(status) else b"ended\n")
+            if not os.WIFSTOPPED(status):
+                os._exit(os.waitstatus_to_exitcode(status) & 255)
+
+    def resize(self, rows, cols, now=False):
+        if not now:
+            self.screen.next_size = rows, cols
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+    def read(self, wait):
+        """Read what comes within the time. False if nothing came."""
+        if not select.select([self.master], [], [], wait)[0]:
+            return False
+        try:
+            data = os.read(self.master, 65536)
+        except OSError:  # the program has ended
+            return False
+        self.screen.feed(data)
+        return bool(data)
+
+    def until(self, condition):
+        end = time.monotonic() + DEADLINE
+        while not condition(self.screen):
+            if time.monotonic() > end:
+                return False
+            self.read(0.1)
+        return True
+
+    def run_for(self, seconds):
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            self.read(left)
+        return self
+
+    def frame(self):
+        """Read on until the pause after the next frame. For -u 10, 100 ms between frames."""
+        self.read(DEADLINE)
+        while self.read(0.03):
+            pass
+        return self.screen.columns()
+
+    def press(self, keys):
+        os.write(self.master, keys)
+
+    def wait(self):
+        """The exit status, negative for a signal, or None if it does not end."""
+        end = time.monotonic() + DEADLINE
+        while self.status is None and time.monotonic() < end:
+            self.read(0.02)
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                while self.read(0.02):
+                    pass
+                self.status = os.waitstatus_to_exitcode(status)
+        return self.status
+
+    def close(self):
+        if self.status is None:
+            os.kill(self.pid, signal.SIGKILL)
+            os.waitpid(self.pid, 0)
+        os.close(self.master)
+        os.close(self.reports)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+def raining(screen):
+    return len(screen.lit()) > screen.rows * screen.cols // 12
+
+
+def given_back(name, session):
+    """The terminal is as it was before, and empty."""
+    screen = session.screen
+    check(f"{name}: the screen is empty", not screen.lit(), screen.lit()[:5])
+    check(f"{name}: cursor and alternate screen", screen.modes == {25: True, 1049: False},
+          screen.modes)
+    now = termios.tcgetattr(session.master)
+    check(f"{name}: terminal attributes", now == session.before, now)
+
+
+def test_arguments():
+    def run(*args):
+        return subprocess.run([PROGRAM, *args], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=DEADLINE)
+
+    source = (Path(__file__).parents[2] / "slopmatrix/main.c").read_text()
+    version = re.search(r'#define VERSION "(.*)"', source)[1]
+    for option in ("-V", "--version"):
+        result = run(option)
+        check(option, (result.returncode, result.stdout) == (0, f"slopmatrix {version}\n"), result)
+    for option in ("-h", "-?", "--help"):
+        result = run(option)
+        check(option, result.returncode == 0 and not result.stderr, result)
+        for letter in "abBcCrmkouMtsLnhV":
+            check(f"{option} names -{letter}", f"\n  -{letter}" in result.stdout, result.stdout)
+    for args, problem in [
+            (["-x"], "unknown option in -x"), (["-aZ"], "unknown option in -aZ"),
+            (["rain"], "unknown argument rain"), (["--rain"], "unknown argument --rain"),
+            (["-"], "unknown argument -"), (["-C"], "a value is missing after -C"),
+            (["-au"], "a value is missing after -u"), (["-C", "pink"], "unknown color pink"),
+            (["-u", "11"], "the delay is not 0 to 10: 11"), (["-u", "-1"], "not 0 to 10: -1"),
+            (["-u", ""], "the delay is not 0 to 10: "), (["-u4x"], "the delay is not 0 to 10: 4x")]:
+        result = run(*args)
+        check(f"{args} is refused", result.returncode == 2 and problem in result.stderr
+              and "usage:" in result.stderr and not result.stdout, result)
+    for args, problem in [([], "standard input and output must be a terminal"),
+                          (["-t", "/dev/null"], "this is not a terminal"),
+                          (["-t", "/dev/none"], "/dev/none: No such file or directory")]:
+        result = run(*args)
+        check(f"{args} without a terminal", result.returncode == 1 and not result.stdout
+              and result.stderr == f"slopmatrix: {problem}\n", result)
+
+
+def test_rain():
+    with Session("-u1") as session:
+        check("it rains", session.until(raining))
+        session.run_for(2)
+        screen = session.screen
+        check("raw mode", not termios.tcgetattr(session.master)[3] &
+              (termios.ICANON | termios.ECHO))
+        check("the cursor is hidden", screen.modes == {25: False, 1049: True}, screen.modes)
+        check("only every second column", all(col % 2 == 0 for _, col, _, _ in screen.changes))
+        check("only printable ASCII", all("!" <= cell.ch <= "~" for cell in screen.lit()))
+        check("not bold", not any(cell.bold for cell in screen.lit()))
+        check("the last row and column are used",
+              {row for row, *_ in screen.changes} == set(range(24)) and
+              {col for _, col, *_ in screen.changes} == set(range(0, 80, 2)))
+        # How a cell may change: a white head appears, turns green, and goes dark.
+        wrong = [change for change in screen.changes if not (
+            (change[2] == BLANK and change[3].color == WHITE) or
+            (change[2].color == WHITE and change[3] == Cell(change[2].ch, GREEN, False)) or
+            (change[2].color == GREEN and change[3] == BLANK))]
+        check("characters stay where they are", not wrong, wrong[:5])
+        # A head comes from the first row, or from one row above.
+        heads, jumped = {}, []
+        for row, col, _, new in screen.changes:
+            if new.ch != " " and new.color == WHITE:
+                if row != 0 and row - 1 not in heads.get(col, ()):
+                    jumped.append((row, col))
+                heads[col] = heads.get(col, set()) - {row - 1} | {row}
+        check("streams move down row by row", not jumped, jumped[:5])
+        session.press(b"q")
+        check("q ends it", session.wait() == 0, session.status)
+        given_back("q", session)
+
+
+def moved(before, after):
+    """How many rows a column moved down (at most 3), or None."""
+    for rows in range(4):
+        if after[rows:] == before[:len(before) - rows]:
+            return rows
+    return None
+
+
+def test_scrolling():
+    for args, same in ((["-o"], True), (["-o", "-a"], False)):
+        with Session(*args, "-u10", rows=12) as session:
+            session.until(raining)
+            speeds, unknown = set(), 0
+            previous = session.frame()
+            for _ in range(12):
+                now = session.frame()
+                steps = [moved(a, b) for a, b in zip(previous, now) if a.strip() or b.strip()]
+                unknown += steps.count(None)
+                speeds.add(len(set(steps)) == 1)
+                previous = now
+            check(f"{args}: whole columns move down", unknown == 0, unknown)
+            check(f"{args}: all at the same speed is {same}", speeds == {True} if same
+                  else False in speeds, speeds)
+
+
+def look(*args, keys=b"", wait=1.5):
+    with Session("-u1", *args) as session:
+        session.until(raining)
+        if keys:
+            session.press(keys)
+        session.run_for(wait)
+        return session.screen
+
+
+def body(screen):
+    """The colours of the characters behind the heads."""
+    return {cell.color for cell in screen.lit()} - {WHITE}
+
+
+def test_colors():
+    keys = b")!@#$%^&"
+    for color, name in enumerate(COLORS):
+        expected = {color} - {WHITE}
+        check(f"-C {name}", body(look("-C", name, wait=0.2)) == expected)
+        check(f"key {keys[color:color + 1]}",
+              body(look("-C", "red" if name != "red" else "blue",
+                        keys=keys[color:color + 1], wait=0.5)) == expected)
+    check("-r", body(look("-r")) == {1, 2, 3, 4, 5, 6})
+    check("key r", len(body(look(keys=b"r"))) == 6)
+    check("a color ends the rainbow", body(look("-r", keys=b"$")) == {4})
+
+
+def test_bold():
+    for args, keys, expected in [(["-B"], b"", {True}), (["-b"], b"", {True, False}),
+                                 ([], b"B", {True}), ([], b"b", {True, False}),
+                                 (["-B"], b"n", {False}), (["-B", "-n"], b"", {False}),
+                                 ([], b"\x1b[B", {False})]:
+        bold = {cell.bold for cell in look(*args, keys=keys).lit()}
+        check(f"bold with {args} and {keys}", bold == expected, bold)
+
+
+def test_characters():
+    check("-m", {cell.ch for cell in look("-m").lit()} == {"λ"})
+    check("key m", {cell.ch for cell in look(keys=b"m").lit()} == {"λ"})
+    check("key m again", len({cell.ch for cell in look("-m", keys=b"m").lit()}) > 20)
+    japanese = {cell.ch for cell in look("-c").lit()}
+    check("-c", len(japanese) > 20 and all("\uff66" <= ch <= "\uff9d" for ch in japanese),
+          japanese)
+
+    def rewritten(screen):
+        return sum(old.ch != new.ch and " " not in (old.ch, new.ch)
+                   for _, _, old, new in screen.changes)
+    check("-k", rewritten(look("-k")) > 50)
+    check("without -k", rewritten(look()) == 0)
+
+
+def test_speed():
+    def heads(delay):
+        with Session("-u10") as session:
+            session.press(delay)
+            session.run_for(0.3)
+            session.screen.changes.clear()
+            session.run_for(1)
+            return sum(row == 0 and new.color == WHITE for row, _, _, new in session.screen.changes)
+    slow, fast = heads(b"9"), heads(b"1")
+    check("a smaller delay is faster", fast > 2 * slow, (slow, fast))
+
+
+def test_message():
+    with Session("-u1", "-M", "Wake up,\x1b[31m Neo\u00e9") as session:
+        session.until(raining)
+        session.run_for(1)
+        text = "Wake up,?[31m Neo??"
+        rows = [session.screen.line(row) for row in (11, 12, 13)]
+        begin = (80 - len(text)) // 2
+        around = slice(begin - 2, begin + len(text) + 2)
+        check("-M in the middle, cleaned", rows[1][around] == f"  {text}  ", rows)
+        check("-M has a border", not (rows[0][around] + rows[2][around]).strip(), rows)
+    with Session("-M", "0123456789", rows=3, cols=4) as session:
+        check("a long message is cut", session.until(lambda s: s.line(1) == "0123"),
+              session.screen.line(1))
+
+
+def test_ending():
+    with Session("-s") as session:
+        session.until(raining)
+        session.press(b"x")
+        check("-s ends with any key", session.wait() == 0, session.status)
+        given_back("-s", session)
+    with Session() as session:
+        session.until(raining)
+        session.press(b"x\x13\x1a")  # Ctrl-S and, with no shell to return to, Ctrl-Z
+        session.run_for(0.5)
+        session.screen.changes.clear()
+        session.run_for(0.5)
+        check("other keys do not end it", bool(session.screen.changes))
+        session.press(b"\x03")
+        check("Ctrl-C ends it", session.wait() == -signal.SIGINT, session.status)
+        given_back("Ctrl-C", session)
+    with Session("-L", "-s") as session:
+        session.until(raining)
+        session.press(b"q\x03\x1a\x1c")
+        session.run_for(0.5)
+        check("-L says so", "  Computer locked.  " in session.screen.line(12),
+              session.screen.line(12))
+        session.screen.changes.clear()
+        session.run_for(0.5)
+        check("no key ends -L", bool(session.screen.changes))
+        os.kill(session.pid, signal.SIGTERM)
+        check("SIGTERM ends -L", session.wait() == -signal.SIGTERM, session.status)
+        given_back("-L", session)
+    with Session() as session:
+        session.until(raining)
+        os.kill(session.pid, signal.SIGHUP)
+        check("SIGHUP ends it", session.wait() == -signal.SIGHUP, session.status)
+    with Session("-u0", "-o") as session:
+        time.sleep(2)  # nobody reads, so the terminal is full
+        os.kill(session.pid, signal.SIGTERM)
+        end = time.monotonic() + DEADLINE
+        pid = 0
+        while not pid and time.monotonic() < end:
+            time.sleep(0.05)
+            pid, session_status = os.waitpid(session.pid, os.WNOHANG)
+        check("a terminal that takes nothing does not keep it", pid != 0)
+        if pid:
+            session.status = os.waitstatus_to_exitcode(session_status)
+
+
+def test_stopping():
+    with Session(shell=True) as session:
+        session.until(raining)
+        session.press(b"\x1a")
+        select.select([session.reports], [], [], DEADLINE)
+        report = os.read(session.reports, 100).split()
+        while session.read(0.1):
+            pass
+        check("Ctrl-Z stops it", report[0] == b"stopped", report)
+        given_back("Ctrl-Z", session)
+        job = int(report[1])
+        os.kill(job, signal.SIGCONT)
+        check("it goes on", session.until(raining))
+        check("it has the terminal again", session.screen.modes == {25: False, 1049: True})
+        # Stopped from outside it cannot tidy up, but it still draws everything again.
+        os.kill(job, signal.SIGSTOP)
+        os.read(session.reports, 100)
+        while session.read(0.1):
+            pass
+        session.screen.clear()
+        termios.tcsetattr(session.master, termios.TCSANOW, session.before)
+        os.kill(job, signal.SIGCONT)
+        check("it draws again after SIGSTOP", session.until(raining))
+        session.press(b"q")
+        check("q still ends it", session.wait() == 0, session.status)
+        given_back("q after a stop", session)
+
+
+def test_sizes():
+    with Session("-u1") as session:
+        session.until(raining)
+        for rows, cols in ((40, 121), (5, 7), (1, 1), (1, 80), (30, 1), (24, 80)):
+            session.resize(rows, cols)
+            check(f"{rows}x{cols} is taken over",
+                  session.until(lambda screen: screen.next_size is None))
+            session.screen.changes.clear()
+            session.run_for(1.5)
+            used = {row for row, *_ in session.screen.changes}, \
+                   {col for _, col, *_ in session.screen.changes}
+            check(f"{rows}x{cols} is used", used == (set(range(rows)), set(range(0, cols, 2))),
+                  used)
+    with Session("-u1", rows=0, cols=0) as session:
+        check("a terminal without a size is 24x80", session.until(raining))
+        session.run_for(1)
+        check("all of 24x80 is used", max(session.screen.changes)[0] == 23 and
+              max(col for _, col, *_ in session.screen.changes) == 78)
+
+
+def test_tty():
+    master, slave = pty.openpty()
+    name = os.ttyname(slave)
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 20, 0, 0))
+    screen = Terminal(10, 20)
+    process = subprocess.Popen([PROGRAM, "-t", name, "-u1"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    end = time.monotonic() + DEADLINE
+    while not raining(screen) and time.monotonic() < end:
+        if select.select([master], [], [], 0.1)[0]:
+            screen.feed(os.read(master, 65536))
+    check("-t uses the terminal", raining(screen))
+    os.write(master, b"q")
+    # Something has to read, but the test's own descriptor keeps the terminal open.
+    while process.poll() is None and time.monotonic() < end:
+        if select.select([master], [], [], 0.1)[0]:
+            screen.feed(os.read(master, 65536))
+    check("-t takes keys from there", process.poll() == 0, process.poll())
+    check("-t writes nothing elsewhere", process.communicate() == (b"", b""))
+    os.close(master)
+    os.close(slave)
+
+
+def run_test(test):
+    test()
+    return checks, failures
+
+
+# The tests mostly wait, so they run at the same time, each in a process of its own.
+if __name__ == "__main__":
+    tests = [value for name, value in list(globals().items()) if name.startswith("test_")]
+    with ProcessPoolExecutor(len(tests), max_tasks_per_child=1) as pool:
+        results = list(pool.map(run_test, tests))
+    checks, failures = map(sum, zip(*results))
+    print(f"{NAME}-test: {checks - failures} of {checks} checks passed")
+    sys.exit(failures != 0)

@@ -1,0 +1,49 @@
+#ifndef SLOPMATRIX_SCREEN_H
+#define SLOPMATRIX_SCREEN_H
+
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <termios.h>
+
+/*
+ * The terminal: raw input, and output that sends only what changed since the last frame. It
+ * uses few ECMA-48 sequences, all of which the Linux console and slopgfx's terminal know.
+ */
+
+enum { BLACK, RED, GREEN, YELLOW, BLUE, MAGENTA, CYAN, WHITE };
+
+struct look {
+    uint32_t ch; /* a Unicode character that is one column wide */
+    uint8_t color;
+    uint8_t bold;
+};
+
+struct screen {
+    int in, out;
+    unsigned rows, cols;
+    struct look *shown;    /* what the terminal shows, rows * cols */
+    struct termios before; /* how the terminal was */
+    const volatile sig_atomic_t *stop; /* not 0: give up a write that the terminal blocks */
+    int failed;            /* a write failed, or was given up */
+    unsigned row, col;     /* where the terminal's cursor is; row == rows if unknown */
+    struct look pen;       /* the colour and weight that are set; ch == 0 if unknown */
+    size_t used;
+    char buffer[4096];
+};
+
+/* Read the terminal's attributes. Returns 0, or -1 with errno set if it is none. */
+int screen_open(struct screen *screen, int in, int out, const volatile sig_atomic_t *stop);
+/* Take the terminal over, with an empty screen. Also after something else has used it.
+ * With lock, the keys that send signals do not. */
+void screen_enter(struct screen *screen, int lock);
+/* Give the terminal back as it was. */
+void screen_leave(struct screen *screen);
+/* Take the terminal's size. Returns 1 if it changed: the screen is then empty. 0 if not,
+ * -1 without memory. */
+int screen_resize(struct screen *screen);
+void screen_put(struct screen *screen, unsigned row, unsigned col, struct look look);
+/* Send everything that was put. Returns 0, or -1 if a write failed since screen_enter. */
+int screen_flush(struct screen *screen);
+
+#endif
