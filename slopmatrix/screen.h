@@ -45,8 +45,9 @@ int screen_open(struct screen *screen, int in, int out, const volatile sig_atomi
  * that ends the program came first: the terminal is then unchanged. */
 int screen_enter(struct screen *screen, int lock);
 /* Give the terminal back as it was, unless that was done. If another job has it now, only what
- * that job needs: the cursor and the normal screen. */
-void screen_leave(struct screen *screen);
+ * that job needs: the cursor and the normal screen. With drop_keys, what was typed and not read is
+ * dropped, as the kernel does by default for the keys that send signals. */
+void screen_leave(struct screen *screen, int drop_keys);
 /* Take the terminal's size. Returns 1 if it changed: the screen is then empty. 0 if not,
  * -1 without memory. */
 int screen_resize(struct screen *screen);

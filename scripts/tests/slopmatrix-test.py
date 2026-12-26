@@ -170,7 +170,11 @@ class Session:
     @staticmethod
     def be_shell(report, orders, args, source):
         """Start the job, and take the terminal back whenever it stops. An order then says how it
-        goes on: f and b are fg and bg, and k is kill, which wakes a stopped job too."""
+        goes on: f and b are fg and bg, and k is kill, which wakes a stopped job too. The last
+        word of a report is how much typed input is left for the shell."""
+        def unread():
+            return struct.unpack("i", fcntl.ioctl(0, termios.FIONREAD, bytes(4)))[0]
+
         signal.signal(signal.SIGTTOU, signal.SIG_IGN)
         job = os.fork()
         if job == 0:
@@ -185,10 +189,10 @@ class Session:
         while True:
             _, status = os.waitpid(job, os.WUNTRACED)
             if not os.WIFSTOPPED(status):
-                os.write(report, b"ended\n")
+                os.write(report, b"ended %d\n" % unread())
                 os._exit(os.waitstatus_to_exitcode(status) & 255)
             os.tcsetpgrp(0, os.getpgrp())
-            os.write(report, b"stopped %d %d\n" % (os.WSTOPSIG(status), job))
+            os.write(report, b"stopped %d %d %d\n" % (os.WSTOPSIG(status), job, unread()))
             order = os.read(orders, 1)
             if order == b"f":
                 os.tcsetpgrp(0, job)
@@ -197,7 +201,8 @@ class Session:
             os.kill(job, signal.SIGCONT)
 
     def report(self):
-        """What the shell says next: [b"stopped", signal, job] or [b"ended"], or [] in time."""
+        """What the shell says next: [b"stopped", signal, job, unread] or [b"ended", unread], or []
+        in time."""
         if not select.select([self.reports], [], [], DEADLINE)[0]:
             return []
         return os.read(self.reports, 100).split()
@@ -644,15 +649,36 @@ def test_terminal_that_becomes_full():
             check(f"{name} ends it on a full terminal", session.ends_unread(DEADLINE))
             session.drain()
             given_back(f"{name} on a full terminal", session)
+    # As with a serial line's flow control, or Ctrl-S in another program.
+    with Session("-u0") as session:
+        fill(session)
+        slave = os.open(os.ptsname(session.master), os.O_RDWR | os.O_NOCTTY)
+        termios.tcflow(slave, termios.TCOOFF)
+        os.kill(session.pid, signal.SIGTERM)
+        time.sleep(1.5)
+        termios.tcflow(slave, termios.TCOON)
+        os.close(slave)
+        check("it ends when the output stands still", session.ends_unread(DEADLINE))
+        session.drain()
+        given_back("output that stood still", session)
+    # What was typed for the program must not become a command of the shell.
+    with Session("-u0", shell=True) as session:
+        fill(session)
+        session.press(b"ls\n")
+        session.press(b"\x03")
+        report = session.report()
+        check("Ctrl-C leaves no typed keys for the shell", report == [b"ended", b"0"], report)
     for name, key in (("SIGTSTP", None), ("Ctrl-Z", b"\x1a")):
         with Session("-u0", shell=True) as session:
             fill(session)
+            session.press(b"ls\n")
             if key:
                 session.press(key)
             else:
                 os.kill(os.tcgetpgrp(session.master), signal.SIGTSTP)
             report = session.report()
             check(f"{name} stops it on a full terminal", report[:1] == [b"stopped"], report)
+            check(f"{name} leaves no typed keys for the shell", report[-1:] == [b"0"], report)
             session.drain()
             given_back(f"{name} on a full terminal", session)
             session.order(b"f")
@@ -715,7 +741,7 @@ def test_killing_a_stopped_job():
                 check(f"{name}: it stops again, as it needs the terminal",
                       report[:2] == [b"stopped", b"%d" % signal.SIGTTOU], report)
             session.order(b"k")
-            check(f"{name}: kill ends it", session.report() == [b"ended"])
+            check(f"{name}: kill ends it", session.report()[:1] == [b"ended"])
             check(f"{name}: as SIGTERM", session.wait() == -signal.SIGTERM & 255, session.status)
             session.drain()
             check(f"{name}: it writes only what is needed",
@@ -736,7 +762,7 @@ def test_input_from_another_terminal():
         check("it runs in the background", session.until(raining))
         os.kill(job, signal.SIGTERM)
         report = session.report()
-        check("SIGTERM ends it in the background", report == [b"ended"], report)
+        check("SIGTERM ends it in the background", report[:1] == [b"ended"], report)
         session.drain()
         check("the background job gives the screen back",
               session.screen.modes == {25: True, 1049: False}, session.screen.modes)

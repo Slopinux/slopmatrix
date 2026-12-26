@@ -10,8 +10,8 @@
 
 /* A serial line has no size (0 by 0). The other end is taken for a classic terminal. */
 enum { DEFAULT_ROWS = 24, DEFAULT_COLS = 80, MOST = 1000 };
-/* TCFLSH and TCOFLUSH of ioctl_tty(2), which sloplibc does not have. */
-enum { DROP = 0x540b, DROP_OUTPUT = 1 };
+/* TCFLSH, TCIFLUSH and TCOFLUSH of ioctl_tty(2), which sloplibc does not have. */
+enum { DROP = 0x540b, DROP_INPUT = 0, DROP_OUTPUT = 1 };
 
 static const struct look blank = {' ', WHITE, 0};
 
@@ -103,7 +103,8 @@ int screen_enter(struct screen *screen, int lock)
     raw.c_iflag &= ~(tcflag_t)(IXON | ISTRIP);
     raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO | IEXTEN);
     /* Otherwise the kernel drops what waits when Ctrl-C or Ctrl-Z is typed, and leave_output could
-     * not know that the switch to the alternate screen may be lost. */
+     * not know that the switch to the alternate screen may be lost. It would drop the typed keys
+     * too: screen_leave does that. */
     raw.c_lflag |= NOFLSH;
     if (lock)
         raw.c_lflag &= ~(tcflag_t)ISIG;
@@ -145,7 +146,7 @@ static void send_last(int out, const char *text)
     while (left > 0) {
         struct pollfd wait = {out, POLLOUT, 0};
         ssize_t count = 0;
-        int ready = poll(&wait, 1, 1000);
+        int ready = poll(&wait, 1, 2000);
 
         if (ready > 0)
             count = write(out, text, left);
@@ -182,7 +183,7 @@ static void leave_output(const struct screen *screen)
     send_last(screen->out, unknown ? ALTERNATE_ON RESTORE : RESTORE);
 }
 
-void screen_leave(struct screen *screen)
+void screen_leave(struct screen *screen, int drop_keys)
 {
     struct sigaction ignore, before;
 
@@ -193,6 +194,9 @@ void screen_leave(struct screen *screen)
     memset(&ignore, 0, sizeof ignore);
     ignore.sa_handler = SIG_IGN;
     (void)sigaction(SIGTTOU, &ignore, &before);
+    /* First, so that what is typed from now on is kept. */
+    if (drop_keys && !in_background(screen->in))
+        (void)ioctl_int(screen->in, DROP, DROP_INPUT);
     leave_output(screen);
     /* Not TCSAFLUSH, which waits for a terminal that takes nothing. */
     if (!in_background(screen->in))

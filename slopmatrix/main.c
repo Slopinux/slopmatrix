@@ -373,7 +373,7 @@ static int run(struct screen *screen, struct rain *rain, struct options *options
 
         if (suspended) {
             suspended = 0;
-            screen_leave(screen);
+            screen_leave(screen, 1);
             handle(SIGTSTP, SIG_DFL);
             (void)raise(SIGTSTP); /* stops here until SIGCONT */
             handle(SIGTSTP, on_signal);
@@ -447,7 +447,8 @@ int main(int argc, char **argv)
 
     status = run(&screen, &rain, &options);
     problem = errno;
-    screen_leave(&screen);
+    /* What was typed before Ctrl-C or Ctrl-\ was for this program, not for the shell. */
+    screen_leave(&screen, ended == SIGINT || ended == SIGQUIT);
     if (status != 0) {
         (void)fprintf(stderr, "slopmatrix: %s\n", strerror(problem));
         return 1;
