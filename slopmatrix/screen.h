@@ -26,6 +26,9 @@ struct screen {
     struct termios before; /* how the terminal was */
     const volatile sig_atomic_t *stop; /* not 0: give up a write that the terminal blocks */
     int entered;           /* between screen_enter and screen_leave */
+    int alternate;         /* the alternate screen was already on at screen_enter */
+    size_t sent;           /* bytes written since screen_enter */
+    size_t switching;      /* how many of these it takes to switch to the alternate screen */
     int failed;            /* a write failed, or was given up */
     unsigned row, col;     /* where the terminal's cursor is; row == rows if unknown */
     struct look pen;       /* the colour and weight that are set; ch == 0 if unknown */

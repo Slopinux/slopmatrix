@@ -15,6 +15,12 @@ enum { DROP = 0x540b, DROP_OUTPUT = 1 };
 
 static const struct look blank = {' ', WHITE, 0};
 
+/* The alternate screen, where there is one, brings back what was shown before. To switch it on
+ * twice is wrong: some terminals, as Vim's, then save the cursor and its colour a second time, over
+ * those of the shell. */
+#define ALTERNATE_ON "\033[?1049h"
+#define ALTERNATE_OFF "\033[?1049l"
+
 int screen_open(struct screen *screen, int in, int out, const volatile sig_atomic_t *stop)
 {
     memset(screen, 0, sizeof *screen);
@@ -42,6 +48,7 @@ int screen_flush(struct screen *screen)
         count = write(screen->out, screen->buffer + done, screen->used - done);
         if (count >= 0) {
             done += (size_t)count;
+            screen->sent += (size_t)count;
         } else if (errno == EAGAIN) {
             /* Another program made the terminal non-blocking. */
             struct pollfd wait = {screen->out, POLLOUT, 0};
@@ -82,6 +89,9 @@ static void forget(struct screen *screen)
 
 int screen_enter(struct screen *screen, int lock)
 {
+    /* Still on if the program was stopped by a signal that it cannot handle. */
+    int alternate = screen->entered && (screen->alternate || screen->sent > 0);
+    const char *text = alternate ? ALTERNATE_OFF ALTERNATE_ON : ALTERNATE_ON;
     struct termios raw = screen->before;
 
     raw.c_iflag &= ~(tcflag_t)(IXON | ISTRIP);
@@ -97,10 +107,13 @@ int screen_enter(struct screen *screen, int lock)
         if (errno != EINTR || *screen->stop != 0)
             return -1;
     screen->entered = 1;
+    screen->alternate = alternate;
+    screen->sent = 0;
+    screen->switching = strlen(text);
     screen->failed = 0;
     screen->used = 0;
-    /* The alternate screen, where there is one, brings back what was shown before. */
-    send_text(screen, "\033[?1049h\033[?25l");
+    send_text(screen, text);
+    send_text(screen, "\033[?25l");
     forget(screen);
     return 0;
 }
@@ -136,9 +149,33 @@ static void send_last(int out, const char *text)
     }
 }
 
-void screen_leave(struct screen *screen)
+/* Give back what the terminal shows. */
+static void leave_output(const struct screen *screen)
 {
     struct pollfd now = {screen->out, POLLOUT, 0};
+    /* Whether it is unknown if the alternate screen is on. */
+    int unknown = screen->sent > 0 && screen->sent < screen->switching;
+
+    if (screen->sent == 0 && !screen->alternate)
+        return; /* it still shows what it did before */
+    if (in_background(screen->out)) {
+        /* Another job writes there, so clear and drop nothing. */
+        send_last(screen->out, "\033[0m\033[?25h" ALTERNATE_OFF);
+        return;
+    }
+    /* On a slow line, what waits would keep the terminal from being ready for a long time. */
+    if (poll(&now, 1, 0) == 0) {
+        (void)ioctl_int(screen->out, DROP, DROP_OUTPUT);
+        unknown = 1;
+    }
+    /* The normal screen must not be cleared. */
+    if (unknown)
+        send_last(screen->out, ALTERNATE_ON);
+    send_last(screen->out, "\033[0m\033[2J\033[H\033[?25h" ALTERNATE_OFF);
+}
+
+void screen_leave(struct screen *screen)
+{
     struct sigaction ignore, before;
 
     if (!screen->entered)
@@ -148,17 +185,7 @@ void screen_leave(struct screen *screen)
     memset(&ignore, 0, sizeof ignore);
     ignore.sa_handler = SIG_IGN;
     (void)sigaction(SIGTTOU, &ignore, &before);
-    if (in_background(screen->out)) {
-        /* Another job writes there, so clear and drop nothing. */
-        send_last(screen->out, "\033[0m\033[?25h\033[?1049l");
-    } else {
-        /* On a slow line, what waits would keep the terminal from being ready for a long time.
-         * That may be the sequence for the alternate screen, so it comes again: the normal screen
-         * must not be cleared. */
-        if (poll(&now, 1, 0) == 0)
-            (void)ioctl_int(screen->out, DROP, DROP_OUTPUT);
-        send_last(screen->out, "\033[?1049h\033[0m\033[2J\033[H\033[?25h\033[?1049l");
-    }
+    leave_output(screen);
     /* Not TCSAFLUSH, which waits for a terminal that takes nothing. */
     if (!in_background(screen->in))
         while (tcsetattr(screen->in, TCSANOW, &screen->before) != 0 && errno == EINTR)

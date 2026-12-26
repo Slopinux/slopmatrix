@@ -51,6 +51,7 @@ class Terminal:
         self.text = ""
         self.received = 0  # bytes
         self.modes = {25: True, 1049: False}
+        self.saved_twice = 0  # how often the alternate screen came while it was on
         self.color, self.bold = 7, False
         self.changes = []  # (row, col, old cell, new cell)
         self.frames = None  # if a list, the columns after every frame
@@ -86,6 +87,8 @@ class Terminal:
 
     def control(self, private, args, letter):
         if private and letter in "hl" and args[0] in self.modes:
+            # Some terminals, as Vim's, then save the cursor and its colour over the shell's.
+            self.saved_twice += args[0] == 1049 and letter == "h" and self.modes[1049]
             self.modes[args[0]] = letter == "h"
         elif letter == "H":
             self.row = max(args[0], 1) - 1
@@ -139,6 +142,7 @@ class Session:
     def __init__(self, *args, rows=24, cols=80, shell=False, source=None, earlier=b""):
         self.screen = Terminal(rows or 24, cols or 80)
         self.status = None
+        self.dropped = False  # the terminal was full, so the program may switch screens again
         go, ready = os.pipe()
         reports, report = os.pipe()
         orders, self.orders = os.pipe()
@@ -297,6 +301,8 @@ class Session:
 
     def __exit__(self, *_):
         self.close()
+        check("the alternate screen is not switched on twice",
+              self.dropped or not self.screen.saved_twice, self.screen.saved_twice)
 
 
 def raining(screen):
@@ -549,6 +555,7 @@ def test_ending():
         os.kill(session.pid, signal.SIGHUP)
         check("SIGHUP ends it", session.wait() == -signal.SIGHUP, session.status)
     with Session("-u0", "-o") as session:
+        session.dropped = True
         time.sleep(2)  # nobody reads, so the terminal is full
         os.kill(session.pid, signal.SIGTERM)
         check("a terminal that takes nothing does not keep it", session.ends_unread(DEADLINE))
@@ -595,8 +602,8 @@ def test_earlier_output():
         # Before each one that clears, the last switch must be to the alternate screen.
         cleared = [data[:match.start()].rpartition(b"\x1b[?1049")[2][:1]
                    for match in re.finditer(rb"\x1b\[2J", data)]
-        check("only the alternate screen is cleared", set(cleared) == {b"h"} and
-              data.endswith(b"\x1b[?1049l"), data[:80])
+        check("only the alternate screen is cleared", not data or
+              (set(cleared) == {b"h"} and data.endswith(b"\x1b[?1049l")), data[:80])
 
 
 def test_stopping():
