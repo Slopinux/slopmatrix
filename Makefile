@@ -1,0 +1,66 @@
+# Builds, tests and prepares releases of slopmatrix with the Slopinux SDK that sdk.lock pins.
+#
+#   make             build and audit the programs in build/bin
+#   make check       and run the host tests, the static analysis and a second build
+#   make run-tests   boot it in Slopinux in QEMU (KERNEL=... for another kernel)
+#   make release     write the unsigned release to build/release and try it with throwaway
+#                    keys, also as an update from version 0.0.0; VERSION=X.Y.Z must be the
+#                    version that settings.mk names, which is the default. A library's
+#                    release is its source archive, which must give the same library, and a
+#                    package if settings.mk sets RELEASE_PACKAGE
+#   make clean       remove build/, sdk/ and the directories in GENERATED; needed before another
+#                    release or SDK
+#
+# The targets are in sdk/component.mk, and what only slopmatrix needs is in settings.mk.
+
+COMPONENT := slopmatrix
+# Copies that settings.mk makes beside build/ and sdk/. Git ignores them.
+GENERATED :=
+
+.PHONY: all clean
+all:
+
+# NAME.lock is one line, the SHA-256 and the URL of an archive that holds the directory NAME/:
+# sdk.lock for the SDK, any other for the source of a library. make fetches what is not there
+# and then starts again. tar -m: the times in the archive are 0.
+define FETCH
+	@set -eu; \
+	if [ -e $(@D) ]; then echo "$(@D)/ is older than $<: $(1)" >&2; exit 1; fi; \
+	read -r sum url <$< || [ -n "$$url" ]; file="build/$${url##*/}"; mkdir -p build; \
+	if [ ! -e "$$file" ]; then \
+	    curl --fail --silent --show-error --location --proto '=https' \
+	        --output "$$file.part" "$$url"; \
+	    echo "$$sum  $$file.part" | sha256sum --check --strict --quiet; \
+	    mv "$$file.part" "$$file"; \
+	fi; \
+	echo "$$sum  $$file" | sha256sum --check --strict --quiet; \
+	tar -xzmf "$$file"
+endef
+
+sdk/component.mk: sdk.lock
+	$(call FETCH,run make clean)
+	@cp sdk.lock sdk/.unpacked
+%/vars.mk %/library.mk: %.lock
+	$(call FETCH,delete it and run make again)
+	@$(call CONTENTS,$*) >$*/.unpacked
+
+# An unpacked library must stay what its lock pins, without a changed or a new file. sdk/ has its
+# own list of its files, so there only the lock is compared.
+CONTENTS = { cat $(1).lock; \
+    find $(1) ! -type d ! -path $(1)/.unpacked -exec sha256sum {} + | LC_ALL=C sort; }
+UNPACKED = $(patsubst %/,%,$(wildcard $(patsubst %.lock,%/,$(filter-out sdk.lock,$(wildcard *.lock)))))
+
+ifneq ($(MAKECMDGOALS),clean)
+$(foreach name,$(UNPACKED),$(if \
+    $(shell $(call CONTENTS,$(name)) | cmp -s - $(name)/.unpacked && echo same),,\
+    $(error $(name)/ is not what $(name).lock pins: delete it and run make again)))
+$(if $(wildcard sdk/.),$(if $(shell cmp -s sdk.lock sdk/.unpacked && echo same),,\
+    $(error sdk/ is not what sdk.lock pins: run make clean)))
+include sdk/component.mk
+endif
+
+# Some tests leave directories that rm may not empty. The - is for those of another user, into
+# which find may not go: rm then still deletes the rest.
+clean:
+	-[ ! -d build ] || find build -type d ! -perm -u=rwx -exec chmod u+rwx {} \;
+	rm -rf build sdk $(GENERATED)
