@@ -397,6 +397,8 @@ static int run(struct screen *screen, struct rain *rain, struct options *options
         if (screen_flush(screen) != 0) {
             if (ended != 0)
                 break;
+            if (suspended)
+                continue;
             errno = EIO;
             return -1;
         }
@@ -426,7 +428,7 @@ int main(int argc, char **argv)
             return 1;
         }
     }
-    if (screen_open(&screen, in, out, &ended) != 0) {
+    if (screen_open(&screen, in, out, &ended, &suspended) != 0) {
         (void)fprintf(stderr, "slopmatrix: %s\n",
                       options.tty != NULL ? "this is not a terminal"
                                           : "standard input and output must be a terminal");

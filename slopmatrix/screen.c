@@ -20,13 +20,19 @@ static const struct look blank = {' ', WHITE, 0};
  * those of the shell. */
 #define ALTERNATE_ON "\033[?1049h"
 #define ALTERNATE_OFF "\033[?1049l"
+#define RESTORE "\033[0m\033[2J\033[H\033[?25h" ALTERNATE_OFF
+/* More than what a pseudo-terminal (about 12 KB) or a serial line (4 KB) keeps waiting: when this
+ * much was sent, the beginning has arrived. */
+enum { MOST_WAITING = 16384 };
 
-int screen_open(struct screen *screen, int in, int out, const volatile sig_atomic_t *stop)
+int screen_open(struct screen *screen, int in, int out, const volatile sig_atomic_t *stop,
+                const volatile sig_atomic_t *pause)
 {
     memset(screen, 0, sizeof *screen);
     screen->in = in;
     screen->out = out;
     screen->stop = stop;
+    screen->pause = pause;
     if (!isatty(out))
         return -1;
     return tcgetattr(in, &screen->before);
@@ -41,7 +47,7 @@ int screen_flush(struct screen *screen)
 
         /* Before every write: the terminal may take nothing, and nothing would end the write if
          * the signal came before it. During a write, the signal makes it return. */
-        if (*screen->stop != 0) {
+        if (*screen->stop != 0 || *screen->pause != 0) {
             screen->failed = 1;
             break;
         }
@@ -96,6 +102,9 @@ int screen_enter(struct screen *screen, int lock)
 
     raw.c_iflag &= ~(tcflag_t)(IXON | ISTRIP);
     raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO | IEXTEN);
+    /* Otherwise the kernel drops what waits when Ctrl-C or Ctrl-Z is typed, and leave_output could
+     * not know that the switch to the alternate screen may be lost. */
+    raw.c_lflag |= NOFLSH;
     if (lock)
         raw.c_lflag &= ~(tcflag_t)ISIG;
     raw.c_cc[VMIN] = 1;
@@ -166,12 +175,11 @@ static void leave_output(const struct screen *screen)
     /* On a slow line, what waits would keep the terminal from being ready for a long time. */
     if (poll(&now, 1, 0) == 0) {
         (void)ioctl_int(screen->out, DROP, DROP_OUTPUT);
-        unknown = 1;
+        unknown |= screen->sent < MOST_WAITING;
     }
-    /* The normal screen must not be cleared. */
-    if (unknown)
-        send_last(screen->out, ALTERNATE_ON);
-    send_last(screen->out, "\033[0m\033[2J\033[H\033[?25h" ALTERNATE_OFF);
+    /* The normal screen must not be cleared. Both at once: if the terminal takes nothing for too
+     * long, the second part must not come without the first. */
+    send_last(screen->out, unknown ? ALTERNATE_ON RESTORE : RESTORE);
 }
 
 void screen_leave(struct screen *screen)

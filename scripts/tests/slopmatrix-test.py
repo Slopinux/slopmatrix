@@ -583,27 +583,82 @@ def test_signal_between_writes():
             check("a signal between two writes ends it", session.ends_unread(3))
 
 
+def only_alternate_cleared(name, data):
+    """Before each sequence that clears, the last switch must be to the alternate screen, and the
+    last one of all must be back. Or it sent nothing."""
+    cleared = [data[:match.start()].rpartition(b"\x1b[?1049")[2][:1]
+               for match in re.finditer(rb"\x1b\[2J", data)]
+    check(f"{name}: only the alternate screen is cleared", set(cleared) <= {b"h"} and
+          (b"\x1b" not in data or data.endswith(b"\x1b[?1049l")), data[-80:])
+
+
 def test_earlier_output():
     """What the terminal showed before must stay, however soon the program ends."""
     # More than the 4096 bytes that the reading end keeps, but less than makes the terminal full.
     earlier = b"".join(b"line %d\n" % number for number in range(600))
-    with Session("-u10", earlier=earlier) as session:
-        time.sleep(0.5)
-        os.kill(session.pid, signal.SIGTERM)
-        check("it ends before its output was read", session.ends_unread(DEADLINE))
-        data = session.rest()
-        check("earlier output is not lost", data.startswith(earlier.replace(b"\n", b"\r\n")),
-              len(data))
+    shown = earlier.replace(b"\n", b"\r\n")
+    # For a typed key the kernel itself would drop the output, and the program would not know.
+    for name, key in (("SIGTERM", None), ("Ctrl-C", b"\x03"), ("Ctrl-\\", b"\x1c")):
+        with Session("-u10", earlier=earlier) as session:
+            time.sleep(0.5)
+            if key:
+                session.press(key)
+            else:
+                os.kill(session.pid, signal.SIGTERM)
+            check(f"{name}: it ends before its output was read", session.ends_unread(DEADLINE))
+            data = session.rest()
+            check(f"{name}: earlier output is not lost", data.startswith(shown), len(data))
+            only_alternate_cleared(name, data)
     with Session(earlier=Session.FULL) as session:
         time.sleep(0.5)
         os.kill(session.pid, signal.SIGTERM)
         check("it ends before the terminal took anything", session.ends_unread(DEADLINE))
-        data = session.rest().lstrip(b" ")
-        # Before each one that clears, the last switch must be to the alternate screen.
-        cleared = [data[:match.start()].rpartition(b"\x1b[?1049")[2][:1]
-                   for match in re.finditer(rb"\x1b\[2J", data)]
-        check("only the alternate screen is cleared", not data or
-              (set(cleared) == {b"h"} and data.endswith(b"\x1b[?1049l")), data[:80])
+        only_alternate_cleared("a full terminal", session.rest())
+    # The terminal takes output again when the program has given up a part of what it sends last.
+    with Session("-u0", earlier=earlier) as session:
+        time.sleep(1)
+        slave = os.open(os.ptsname(session.master), os.O_RDWR | os.O_NOCTTY)
+        termios.tcflow(slave, termios.TCOOFF)
+        os.kill(session.pid, signal.SIGTERM)
+        time.sleep(1.5)
+        termios.tcflow(slave, termios.TCOON)
+        os.close(slave)
+        check("it ends when the output was stopped", session.ends_unread(DEADLINE))
+        only_alternate_cleared("stopped output", session.rest())
+
+
+def test_terminal_that_becomes_full():
+    """Nobody reads any more, long after the switch to the alternate screen has arrived. The
+    program must not switch again, which every session checks, and it can still be stopped."""
+    def fill(session):
+        session.until(lambda screen: screen.received > 50000)
+        time.sleep(0.5)
+
+    for name, key in (("SIGTERM", None), ("Ctrl-C", b"\x03")):
+        with Session("-u0") as session:
+            fill(session)
+            if key:
+                session.press(key)
+            else:
+                os.kill(session.pid, signal.SIGTERM)
+            check(f"{name} ends it on a full terminal", session.ends_unread(DEADLINE))
+            session.drain()
+            given_back(f"{name} on a full terminal", session)
+    for name, key in (("SIGTSTP", None), ("Ctrl-Z", b"\x1a")):
+        with Session("-u0", shell=True) as session:
+            fill(session)
+            if key:
+                session.press(key)
+            else:
+                os.kill(os.tcgetpgrp(session.master), signal.SIGTSTP)
+            report = session.report()
+            check(f"{name} stops it on a full terminal", report[:1] == [b"stopped"], report)
+            session.drain()
+            given_back(f"{name} on a full terminal", session)
+            session.order(b"f")
+            check(f"{name}: it goes on", session.until(raining))
+            session.press(b"q")
+            check(f"{name}: q still ends it", session.wait() == 0, session.status)
 
 
 def test_stopping():
