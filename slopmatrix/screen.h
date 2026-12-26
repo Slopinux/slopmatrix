@@ -39,7 +39,8 @@ int screen_open(struct screen *screen, int in, int out, const volatile sig_atomi
  * With lock, the keys that send signals do not. Returns 0, or -1 with errno set, also if a signal
  * that ends the program came first: the terminal is then unchanged. */
 int screen_enter(struct screen *screen, int lock);
-/* Give the terminal back as it was, unless that was done or another job has it now. */
+/* Give the terminal back as it was, unless that was done. If another job has it now, only what
+ * that job needs: the cursor and the normal screen. */
 void screen_leave(struct screen *screen);
 /* Take the terminal's size. Returns 1 if it changed: the screen is then empty. 0 if not,
  * -1 without memory. */

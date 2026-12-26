@@ -91,8 +91,9 @@ int screen_enter(struct screen *screen, int lock)
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
     /* If another job has the terminal, this stops the program until it is in the foreground, or
-     * until a signal ends it. */
-    while (tcsetattr(screen->in, TCSANOW, &raw) != 0)
+     * until a signal ends it. TCSADRAIN: what was written before is then out of the way of
+     * screen_leave, which may drop what waits. */
+    while (tcsetattr(screen->in, TCSADRAIN, &raw) != 0)
         if (errno != EINTR || *screen->stop != 0)
             return -1;
     screen->entered = 1;
@@ -104,46 +105,65 @@ int screen_enter(struct screen *screen, int lock)
     return 0;
 }
 
-/* Whether another job of the shell has the terminal. Not if it is no job control terminal of this
- * program, as with -t: then there is no foreground group to ask for. */
-static int in_background(const struct screen *screen)
+/* Whether another job of the shell has the terminal. Not if it is not the one that controls this
+ * program's jobs, as with -t: then there is no foreground group to ask for. */
+static int in_background(int terminal)
 {
-    pid_t group = tcgetpgrp(screen->in);
+    pid_t group = tcgetpgrp(terminal);
 
     return group >= 0 && group != getpgrp();
 }
 
+/* Send this, but do not wait long: a terminal that takes nothing must not keep the program from
+ * ending. */
+static void send_last(int out, const char *text)
+{
+    size_t left = strlen(text);
+
+    while (left > 0) {
+        struct pollfd wait = {out, POLLOUT, 0};
+        ssize_t count = 0;
+        int ready = poll(&wait, 1, 1000);
+
+        if (ready > 0)
+            count = write(out, text, left);
+        if (ready == 0 || ((ready < 0 || count < 0) && errno != EINTR && errno != EAGAIN))
+            return;
+        if (count > 0) {
+            text += count;
+            left -= (size_t)count;
+        }
+    }
+}
+
 void screen_leave(struct screen *screen)
 {
-    static const char restore[] = "\033[0m\033[2J\033[H\033[?25h\033[?1049l";
-    size_t done = 0;
+    struct pollfd now = {screen->out, POLLOUT, 0};
+    struct sigaction ignore, before;
 
     if (!screen->entered)
         return;
     screen->entered = 0;
-    /* It is the other job's now, and tcsetattr would stop this one. */
-    if (in_background(screen))
-        return;
-    /* What the terminal has not taken yet is not needed any more. On a slow line it would keep
-     * the terminal from being ready for a long time. */
-    (void)ioctl_int(screen->out, DROP, DROP_OUTPUT);
-    while (done < sizeof restore - 1) {
-        struct pollfd wait = {screen->out, POLLOUT, 0};
-        ssize_t count = 0;
-        /* A terminal that takes nothing must not keep the program from ending. */
-        int ready = poll(&wait, 1, 1000);
-
-        if (ready > 0)
-            count = write(screen->out, restore + done, sizeof restore - 1 - done);
-        if (ready == 0 || ((ready < 0 || count < 0) && errno != EINTR && errno != EAGAIN))
-            break;
-        if (count > 0)
-            done += (size_t)count;
+    /* In the background even the little that is done there would stop the program. */
+    memset(&ignore, 0, sizeof ignore);
+    ignore.sa_handler = SIG_IGN;
+    (void)sigaction(SIGTTOU, &ignore, &before);
+    if (in_background(screen->out)) {
+        /* Another job writes there, so clear and drop nothing. */
+        send_last(screen->out, "\033[0m\033[?25h\033[?1049l");
+    } else {
+        /* On a slow line, what waits would keep the terminal from being ready for a long time.
+         * That may be the sequence for the alternate screen, so it comes again: the normal screen
+         * must not be cleared. */
+        if (poll(&now, 1, 0) == 0)
+            (void)ioctl_int(screen->out, DROP, DROP_OUTPUT);
+        send_last(screen->out, "\033[?1049h\033[0m\033[2J\033[H\033[?25h\033[?1049l");
     }
-    /* Not TCSAFLUSH, which waits for such a terminal too. */
-    while (!in_background(screen) && tcsetattr(screen->in, TCSANOW, &screen->before) != 0 &&
-           errno == EINTR)
-        ;
+    /* Not TCSAFLUSH, which waits for a terminal that takes nothing. */
+    if (!in_background(screen->in))
+        while (tcsetattr(screen->in, TCSANOW, &screen->before) != 0 && errno == EINTR)
+            ;
+    (void)sigaction(SIGTTOU, &before, NULL);
 }
 
 static unsigned limit(unsigned value, unsigned otherwise)

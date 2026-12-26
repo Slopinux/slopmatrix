@@ -253,9 +253,10 @@ static int press(struct options *options, char key)
 /*
  * Arrow and function keys send ESC and more characters, which are no commands. They can come in
  * several reads, so this keeps where in such a sequence the input is. Returns 1 if the key is a
- * part of one. ESC itself is not, and neither is a character after it that begins no sequence.
+ * part of one. ESC itself is not. A character after it that begins no sequence is Alt with that
+ * key, and no command, if both came together; otherwise someone pressed Escape before.
  */
-static int in_sequence(enum sequence *state, char key)
+static int in_sequence(enum sequence *state, char key, int together)
 {
     enum sequence before = *state;
 
@@ -271,7 +272,7 @@ static int in_sequence(enum sequence *state, char key)
     else if ((before == AFTER_BRACKET || before == PARAMETERS) && (key < '@' || key > '~'))
         *state = PARAMETERS;
     else
-        return before != NO_SEQUENCE && before != AFTER_ESC;
+        return before != NO_SEQUENCE && (before != AFTER_ESC || together);
     return 1;
 }
 
@@ -352,7 +353,7 @@ static int wait_frame(const struct screen *screen, struct options *options,
             if (count == 0)
                 return 1; /* the terminal is gone */
             for (i = 0; i < count; i++)
-                if (!in_sequence(sequence, keys[i]) && press(options, keys[i]))
+                if (!in_sequence(sequence, keys[i], i > 0) && press(options, keys[i]))
                     return 1;
         }
         left = end - milliseconds();
