@@ -80,13 +80,12 @@ static void grow(struct rain *rain, unsigned x)
 
     for (y = rain->rows; y-- > 0;) {
         struct cell *cell = &rain->cells[(size_t)y * rain->columns + x];
-        const struct cell *above = cell - rain->columns;
 
         cell->head = 0;
         if (cell->left > 0)
             cell->left--;
-        if (y > 0 && above->head)
-            *cell = light(rain, above->left, 1);
+        if (y > 0 && (cell - rain->columns)->head)
+            *cell = light(rain, (cell - rain->columns)->left, 1);
     }
     length = start(rain, &rain->column[x]);
     if (length > 0)

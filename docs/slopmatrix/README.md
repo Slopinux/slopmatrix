@@ -14,8 +14,8 @@ slopmatrix [-abBchkLmnorsV] [-C color] [-M message] [-t tty] [-u delay]
 |---|---|
 | `-a` | the columns move at different speeds |
 | `-b` | some characters are bold, at random |
-| `-B` | all characters are bold |
-| `-n` | no character is bold (default); of `-b`, `-B` and `-n` the last one counts |
+| `-B` | all characters are bold, also with `-b` |
+| `-n` | no character is bold (default), also with `-b` or `-B` |
 | `-c` | Japanese characters (half-width katakana); the terminal's font must have them |
 | `-C color` | `green` (default), `red`, `blue`, `white`, `yellow`, `cyan`, `magenta` or `black` |
 | `-r` | rainbow: every character has its own color |

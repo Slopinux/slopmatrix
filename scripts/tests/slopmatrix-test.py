@@ -47,8 +47,9 @@ class Terminal:
     def __init__(self, rows, cols):
         self.rows, self.cols = rows, cols
         self.next_size = None
-        self.decoder = codecs.getincrementaldecoder("utf-8")()
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.text = ""
+        self.received = 0  # bytes
         self.modes = {25: True, 1049: False}
         self.color, self.bold = 7, False
         self.changes = []  # (row, col, old cell, new cell)
@@ -61,6 +62,7 @@ class Terminal:
         self.row = self.col = 0
 
     def feed(self, data):
+        self.received += len(data)
         self.text += self.decoder.decode(data)
         while self.text:
             if self.text[0] != "\x1b":
@@ -68,6 +70,11 @@ class Terminal:
                 self.text = self.text[1:]
                 continue
             match = self.SEQUENCE.match(self.text)
+            # The program drops what the terminal has not taken yet when it ends, maybe in the
+            # middle of a sequence. The next one then begins, as in a real terminal.
+            if not match and (cut := re.match(r"\x1b\[?\??[0-9;]*(?=\x1b)", self.text)):
+                self.text = self.text[cut.end():]
+                continue
             if not match:
                 if len(self.text) > 20:
                     raise ValueError(f"unknown sequence {self.text[:20]!r}")
@@ -125,25 +132,30 @@ class Session:
         self.status = None
         go, ready = os.pipe()
         reports, report = os.pipe()
+        orders, self.orders = os.pipe()
         self.pid, self.master = pty.fork()
         if self.pid == 0:
             try:
                 os.close(ready)
+                os.close(self.orders)
                 os.read(go, 1)  # until the size is set
                 if shell:
-                    self.be_shell(report, args)
+                    self.be_shell(report, orders, args)
                 os.execv(PROGRAM, [NAME, *args])
             finally:
                 os._exit(127)
         os.close(go)
         os.close(report)
+        os.close(orders)
         self.reports = reports
         self.resize(rows, cols, now=True)
         self.before = termios.tcgetattr(self.master)
         os.close(ready)
 
     @staticmethod
-    def be_shell(report, args):
+    def be_shell(report, orders, args):
+        """Start the job, and take the terminal back whenever it stops. An order then says how it
+        goes on: f and b are fg and bg, and k is kill, which wakes a stopped job too."""
         signal.signal(signal.SIGTTOU, signal.SIG_IGN)
         job = os.fork()
         if job == 0:
@@ -153,9 +165,30 @@ class Session:
             os.execv(PROGRAM, [NAME, *args])
         while True:
             _, status = os.waitpid(job, os.WUNTRACED)
-            os.write(report, b"stopped %d\n" % job if os.WIFSTOPPED(status) else b"ended\n")
             if not os.WIFSTOPPED(status):
+                os.write(report, b"ended\n")
                 os._exit(os.waitstatus_to_exitcode(status) & 255)
+            os.tcsetpgrp(0, os.getpgrp())
+            os.write(report, b"stopped %d %d\n" % (os.WSTOPSIG(status), job))
+            order = os.read(orders, 1)
+            if order == b"f":
+                os.tcsetpgrp(0, job)
+            elif order == b"k":
+                os.kill(job, signal.SIGTERM)
+            os.kill(job, signal.SIGCONT)
+
+    def report(self):
+        """What the shell says next: [b"stopped", signal, job] or [b"ended"], or [] in time."""
+        if not select.select([self.reports], [], [], DEADLINE)[0]:
+            return []
+        return os.read(self.reports, 100).split()
+
+    def order(self, order):
+        os.write(self.orders, order)
+
+    def drain(self):
+        while self.read(0.1):
+            pass
 
     def resize(self, rows, cols, now=False):
         if not now:
@@ -190,7 +223,7 @@ class Session:
     def frame(self):
         """Read on until the pause after the next frame. For -u 10, 100 ms between frames."""
         self.read(DEADLINE)
-        while self.read(0.03):
+        while self.read(0.05):
             pass
         return self.screen.columns()
 
@@ -209,12 +242,23 @@ class Session:
                 self.status = os.waitstatus_to_exitcode(status)
         return self.status
 
+    def ends_unread(self, seconds):
+        """Whether it ends in time although nobody reads its output."""
+        end = time.monotonic() + seconds
+        while self.status is None and time.monotonic() < end:
+            time.sleep(0.02)
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                self.status = os.waitstatus_to_exitcode(status)
+        return self.status is not None
+
     def close(self):
         if self.status is None:
             os.kill(self.pid, signal.SIGKILL)
             os.waitpid(self.pid, 0)
         os.close(self.master)
         os.close(self.reports)
+        os.close(self.orders)
 
     def __enter__(self):
         return self
@@ -358,10 +402,37 @@ def test_colors():
 def test_bold():
     for args, keys, expected in [(["-B"], b"", {True}), (["-b"], b"", {True, False}),
                                  ([], b"B", {True}), ([], b"b", {True, False}),
-                                 (["-B"], b"n", {False}), (["-B", "-n"], b"", {False}),
-                                 ([], b"\x1b[B", {False})]:
+                                 (["-B"], b"n", {False}), (["-n"], b"B", {True}),
+                                 # -n overrides both others, and -B overrides -b, in any order.
+                                 (["-B", "-n"], b"", {False}), (["-n", "-B"], b"", {False}),
+                                 (["-b", "-n"], b"", {False}), (["-n", "-b"], b"", {False}),
+                                 (["-b", "-B"], b"", {True}), (["-B", "-b"], b"", {True})]:
         bold = {cell.bold for cell in look(*args, keys=keys).lit()}
         check(f"bold with {args} and {keys}", bold == expected, bold)
+
+
+def test_sequences():
+    """Keys that send a sequence are no commands, also if it comes byte by byte: Down and F2 of
+    the Linux console would turn bold on, and Shift-Up of rxvt the different speeds."""
+    for keys in (b"\x1b[B", b"\x1b[1;2B", b"\x1bOB", b"\x1b[[B", b"\x1b\x1b[B"):
+        for pause in (0, 0.03):
+            with Session("-u1") as session:
+                session.until(raining)
+                for key in [keys] if not pause else [keys[i:i + 1] for i in range(len(keys))]:
+                    session.press(key)
+                    session.run_for(pause)
+                session.run_for(0.5)
+                check(f"{keys} with pauses of {pause} s is no command",
+                      not any(cell.bold for cell in session.screen.lit()))
+                session.press(b"B")
+                check(f"a key after {keys} with pauses of {pause} s is one", session.until(
+                    lambda screen: all(cell.bold for cell in screen.lit())))
+    with Session("-u10") as session:
+        session.until(raining)
+        session.press(b"\x1b")
+        session.run_for(0.2)
+        session.press(b"q")
+        check("q after Escape ends it", session.wait() == 0, session.status)
 
 
 def test_characters():
@@ -441,42 +512,90 @@ def test_ending():
     with Session("-u0", "-o") as session:
         time.sleep(2)  # nobody reads, so the terminal is full
         os.kill(session.pid, signal.SIGTERM)
-        end = time.monotonic() + DEADLINE
-        pid = 0
-        while not pid and time.monotonic() < end:
-            time.sleep(0.05)
-            pid, session_status = os.waitpid(session.pid, os.WNOHANG)
-        check("a terminal that takes nothing does not keep it", pid != 0)
-        if pid:
-            session.status = os.waitstatus_to_exitcode(session_status)
+        check("a terminal that takes nothing does not keep it", session.ends_unread(DEADLINE))
+        session.drain()
+        given_back("a full terminal", session)
+
+
+def test_signal_between_writes():
+    """The terminal becomes full and the signal comes while the program computes a frame. It must
+    not start a write then, which nothing would interrupt. Without that check nearly every try
+    fails."""
+    for _ in range(4):
+        with Session("-u0", rows=200, cols=400) as session:
+            # Read fast, without a look at it: the program then computes most of the time.
+            end = time.monotonic() + 0.15
+            while time.monotonic() < end:
+                os.read(session.master, 65536)
+            os.kill(session.pid, signal.SIGSTOP)
+            os.waitpid(session.pid, os.WUNTRACED)
+            while select.select([session.master], [], [], 0.05)[0]:
+                os.read(session.master, 65536)
+            slave = os.open(os.ptsname(session.master), os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            try:
+                while True:
+                    os.write(slave, b" " * 4096)
+            except BlockingIOError:
+                pass
+            os.close(slave)
+            os.kill(session.pid, signal.SIGTERM)
+            os.kill(session.pid, signal.SIGCONT)
+            check("a signal between two writes ends it", session.ends_unread(3))
 
 
 def test_stopping():
     with Session(shell=True) as session:
         session.until(raining)
         session.press(b"\x1a")
-        select.select([session.reports], [], [], DEADLINE)
-        report = os.read(session.reports, 100).split()
-        while session.read(0.1):
-            pass
-        check("Ctrl-Z stops it", report[0] == b"stopped", report)
+        report = session.report()
+        session.drain()
+        check("Ctrl-Z stops it", report[:1] == [b"stopped"], report)
         given_back("Ctrl-Z", session)
-        job = int(report[1])
-        os.kill(job, signal.SIGCONT)
+        job = int(report[2])
+        session.order(b"f")
         check("it goes on", session.until(raining))
         check("it has the terminal again", session.screen.modes == {25: False, 1049: True})
         # Stopped from outside it cannot tidy up, but it still draws everything again.
         os.kill(job, signal.SIGSTOP)
-        os.read(session.reports, 100)
-        while session.read(0.1):
-            pass
+        session.report()
+        session.drain()
         session.screen.clear()
         termios.tcsetattr(session.master, termios.TCSANOW, session.before)
-        os.kill(job, signal.SIGCONT)
+        session.order(b"f")
         check("it draws again after SIGSTOP", session.until(raining))
         session.press(b"q")
         check("q still ends it", session.wait() == 0, session.status)
         given_back("q after a stop", session)
+
+
+def test_killing_a_stopped_job():
+    """The shell has the terminal then, so the job must end without touching it."""
+    for name, stop, background in (("Ctrl-Z", b"\x1a", False), ("Ctrl-Z and bg", b"\x1a", True),
+                                   ("SIGSTOP", None, False)):
+        with Session("-u1", shell=True) as session:
+            session.until(raining)
+            if stop:
+                session.press(stop)
+            else:
+                # The job is the terminal's foreground process group.
+                os.kill(os.tcgetpgrp(session.master), signal.SIGSTOP)
+            session.report()
+            session.drain()
+            termios.tcsetattr(session.master, termios.TCSANOW, session.before)
+            received = session.screen.received
+            if background:
+                session.order(b"b")
+                report = session.report()
+                check(f"{name}: it stops again, as it needs the terminal",
+                      report[:2] == [b"stopped", b"%d" % signal.SIGTTOU], report)
+            session.order(b"k")
+            check(f"{name}: kill ends it", session.report() == [b"ended"])
+            check(f"{name}: as SIGTERM", session.wait() == -signal.SIGTERM & 255, session.status)
+            session.drain()
+            check(f"{name}: it writes nothing", session.screen.received == received,
+                  session.screen.received - received)
+            now = termios.tcgetattr(session.master)
+            check(f"{name}: terminal attributes", now == session.before, now)
 
 
 def test_sizes():
@@ -527,11 +646,14 @@ def run_test(test):
     return checks, failures
 
 
-# The tests mostly wait, so they run at the same time, each in a process of its own.
+# The tests mostly wait, so they run at the same time, each in a process of its own. The one that
+# needs the processor comes afterwards, because others measure the time between two frames.
 if __name__ == "__main__":
-    tests = [value for name, value in list(globals().items()) if name.startswith("test_")]
+    tests = [value for name, value in list(globals().items())
+             if name.startswith("test_") and value != test_signal_between_writes]
     with ProcessPoolExecutor(len(tests), max_tasks_per_child=1) as pool:
         results = list(pool.map(run_test, tests))
+        results.append(pool.submit(run_test, test_signal_between_writes).result())
     checks, failures = map(sum, zip(*results))
     print(f"{NAME}-test: {checks - failures} of {checks} checks passed")
     sys.exit(failures != 0)

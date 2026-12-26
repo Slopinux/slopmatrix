@@ -25,6 +25,7 @@ struct screen {
     struct look *shown;    /* what the terminal shows, rows * cols */
     struct termios before; /* how the terminal was */
     const volatile sig_atomic_t *stop; /* not 0: give up a write that the terminal blocks */
+    int entered;           /* between screen_enter and screen_leave */
     int failed;            /* a write failed, or was given up */
     unsigned row, col;     /* where the terminal's cursor is; row == rows if unknown */
     struct look pen;       /* the colour and weight that are set; ch == 0 if unknown */
@@ -35,9 +36,10 @@ struct screen {
 /* Read the terminal's attributes. Returns 0, or -1 with errno set if it is none. */
 int screen_open(struct screen *screen, int in, int out, const volatile sig_atomic_t *stop);
 /* Take the terminal over, with an empty screen. Also after something else has used it.
- * With lock, the keys that send signals do not. */
-void screen_enter(struct screen *screen, int lock);
-/* Give the terminal back as it was. */
+ * With lock, the keys that send signals do not. Returns 0, or -1 with errno set, also if a signal
+ * that ends the program came first: the terminal is then unchanged. */
+int screen_enter(struct screen *screen, int lock);
+/* Give the terminal back as it was, unless that was done or another job has it now. */
 void screen_leave(struct screen *screen);
 /* Take the terminal's size. Returns 1 if it changed: the screen is then empty. 0 if not,
  * -1 without memory. */

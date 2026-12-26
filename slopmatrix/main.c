@@ -21,6 +21,7 @@
 
 enum { SLOWEST = 10, DELAY_MS = 10 };
 enum { BOLD_NONE, BOLD_RANDOM, BOLD_ALL };
+enum sequence { NO_SEQUENCE, AFTER_ESC, AFTER_BRACKET, PARAMETERS, LAST };
 
 struct options {
     struct rain_mode rain;
@@ -150,6 +151,7 @@ static int option_with_value(struct options *options, char option, char *value)
 /* Returns -1 to go on, or the exit status. */
 static int parse(struct options *options, int argc, char **argv)
 {
+    int random_bold = 0, all_bold = 0, no_bold = 0;
     int index;
 
     for (index = 1; index < argc; index++) {
@@ -168,9 +170,9 @@ static int parse(struct options *options, int argc, char **argv)
 
             switch (option) {
             case 'a': options->rain.async = 1; break;
-            case 'b': options->bold = BOLD_RANDOM; break;
-            case 'B': options->bold = BOLD_ALL; break;
-            case 'n': options->bold = BOLD_NONE; break;
+            case 'b': random_bold = 1; break;
+            case 'B': all_bold = 1; break;
+            case 'n': no_bold = 1; break;
             case 'c': options->japanese = 1; break;
             case 'r': options->rainbow = 1; break;
             case 'm': options->lambda = 1; break;
@@ -207,6 +209,13 @@ static int parse(struct options *options, int argc, char **argv)
                 break; /* the value was the rest */
         }
     }
+    /* In any order: -n overrides the other two, and -B overrides -b. */
+    if (no_bold)
+        options->bold = BOLD_NONE;
+    else if (all_bold)
+        options->bold = BOLD_ALL;
+    else if (random_bold)
+        options->bold = BOLD_RANDOM;
     if (options->lock && options->message == NULL)
         options->message = "Computer locked.";
     return -1;
@@ -239,6 +248,31 @@ static int press(struct options *options, char key)
     default: break;
     }
     return 0;
+}
+
+/*
+ * Arrow and function keys send ESC and more characters, which are no commands. They can come in
+ * several reads, so this keeps where in such a sequence the input is. Returns 1 if the key is a
+ * part of one. ESC itself is not, and neither is a character after it that begins no sequence.
+ */
+static int in_sequence(enum sequence *state, char key)
+{
+    enum sequence before = *state;
+
+    if (key == '\033') {
+        *state = AFTER_ESC;
+        return 0;
+    }
+    *state = NO_SEQUENCE;
+    if (before == AFTER_ESC && key == '[')
+        *state = AFTER_BRACKET;
+    else if ((before == AFTER_ESC && key == 'O') || (before == AFTER_BRACKET && key == '['))
+        *state = LAST; /* ESC O and, on the Linux console, ESC [ [ have one more */
+    else if ((before == AFTER_BRACKET || before == PARAMETERS) && (key < '@' || key > '~'))
+        *state = PARAMETERS;
+    else
+        return before != NO_SEQUENCE && before != AFTER_ESC;
+    return 1;
 }
 
 static struct look look_of(const struct options *options, const struct cell *cell)
@@ -297,7 +331,8 @@ static long milliseconds(void)
 }
 
 /* Wait for the next frame and handle the keys that are pressed until then. Returns 1 to quit. */
-static int wait_frame(const struct screen *screen, struct options *options)
+static int wait_frame(const struct screen *screen, struct options *options,
+                      enum sequence *sequence)
 {
     long end = milliseconds() + options->delay * DELAY_MS;
     long left = options->delay * DELAY_MS;
@@ -316,12 +351,9 @@ static int wait_frame(const struct screen *screen, struct options *options)
                 return 1;
             if (count == 0)
                 return 1; /* the terminal is gone */
-            for (i = 0; i < count; i++) {
-                if (press(options, keys[i]))
+            for (i = 0; i < count; i++)
+                if (!in_sequence(sequence, keys[i]) && press(options, keys[i]))
                     return 1;
-                if (keys[i] == '\033')
-                    break; /* the letters of an arrow key are no commands */
-            }
         }
         left = end - milliseconds();
     } while (left > 0 && ended == 0 && !suspended && !continued);
@@ -331,7 +363,10 @@ static int wait_frame(const struct screen *screen, struct options *options)
 /* Returns 0 when it was asked to end, or -1 with errno set. */
 static int run(struct screen *screen, struct rain *rain, struct options *options)
 {
-    screen_enter(screen, options->lock);
+    enum sequence sequence = NO_SEQUENCE;
+
+    if (screen_enter(screen, options->lock) != 0)
+        return ended != 0 ? 0 : -1;
     while (ended == 0) {
         int resized;
 
@@ -342,10 +377,13 @@ static int run(struct screen *screen, struct rain *rain, struct options *options
             (void)raise(SIGTSTP); /* stops here until SIGCONT */
             handle(SIGTSTP, on_signal);
             continued = 1;
+            if (ended != 0)
+                break; /* it was only woken to end, and the shell has the terminal */
         }
         if (continued) {
             continued = 0;
-            screen_enter(screen, options->lock);
+            if (screen_enter(screen, options->lock) != 0)
+                return ended != 0 ? 0 : -1;
         }
         resized = screen_resize(screen);
         if (resized < 0 ||
@@ -361,7 +399,7 @@ static int run(struct screen *screen, struct rain *rain, struct options *options
             errno = EIO;
             return -1;
         }
-        if (wait_frame(screen, options))
+        if (wait_frame(screen, options, &sequence))
             break;
     }
     return 0;

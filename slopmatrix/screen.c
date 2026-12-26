@@ -10,6 +10,8 @@
 
 /* A serial line has no size (0 by 0). The other end is taken for a classic terminal. */
 enum { DEFAULT_ROWS = 24, DEFAULT_COLS = 80, MOST = 1000 };
+/* TCFLSH and TCOFLUSH of ioctl_tty(2), which sloplibc does not have. */
+enum { DROP = 0x540b, DROP_OUTPUT = 1 };
 
 static const struct look blank = {' ', WHITE, 0};
 
@@ -29,23 +31,23 @@ int screen_flush(struct screen *screen)
     size_t done = 0;
 
     while (!screen->failed && done < screen->used) {
-        ssize_t count = write(screen->out, screen->buffer + done, screen->used - done);
+        ssize_t count;
 
+        /* Before every write: the terminal may take nothing, and nothing would end the write if
+         * the signal came before it. During a write, the signal makes it return. */
+        if (*screen->stop != 0) {
+            screen->failed = 1;
+            break;
+        }
+        count = write(screen->out, screen->buffer + done, screen->used - done);
         if (count >= 0) {
             done += (size_t)count;
-            /* A signal also ends a write that has sent only a part. */
-            if (done < screen->used)
-                screen->failed = *screen->stop != 0;
-        } else if (errno == EINTR) {
-            /* The terminal takes nothing, and someone wants to end this. */
-            screen->failed = *screen->stop != 0;
         } else if (errno == EAGAIN) {
             /* Another program made the terminal non-blocking. */
             struct pollfd wait = {screen->out, POLLOUT, 0};
 
-            if (poll(&wait, 1, -1) < 0)
-                screen->failed = *screen->stop != 0;
-        } else {
+            (void)poll(&wait, 1, -1);
+        } else if (errno != EINTR) {
             screen->failed = 1;
         }
     }
@@ -78,7 +80,7 @@ static void forget(struct screen *screen)
     send_text(screen, "\033[0m\033[2J");
 }
 
-void screen_enter(struct screen *screen, int lock)
+int screen_enter(struct screen *screen, int lock)
 {
     struct termios raw = screen->before;
 
@@ -88,28 +90,59 @@ void screen_enter(struct screen *screen, int lock)
         raw.c_lflag &= ~(tcflag_t)ISIG;
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
-    while (tcsetattr(screen->in, TCSANOW, &raw) != 0 && errno == EINTR &&
-           *screen->stop == 0)
-        ;
+    /* If another job has the terminal, this stops the program until it is in the foreground, or
+     * until a signal ends it. */
+    while (tcsetattr(screen->in, TCSANOW, &raw) != 0)
+        if (errno != EINTR || *screen->stop != 0)
+            return -1;
+    screen->entered = 1;
     screen->failed = 0;
     screen->used = 0;
     /* The alternate screen, where there is one, brings back what was shown before. */
     send_text(screen, "\033[?1049h\033[?25l");
     forget(screen);
+    return 0;
+}
+
+/* Whether another job of the shell has the terminal. Not if it is no job control terminal of this
+ * program, as with -t: then there is no foreground group to ask for. */
+static int in_background(const struct screen *screen)
+{
+    pid_t group = tcgetpgrp(screen->in);
+
+    return group >= 0 && group != getpgrp();
 }
 
 void screen_leave(struct screen *screen)
 {
-    struct pollfd wait = {screen->out, POLLOUT, 0};
+    static const char restore[] = "\033[0m\033[2J\033[H\033[?25h\033[?1049l";
+    size_t done = 0;
 
-    screen->failed = 0;
-    screen->used = 0;
-    send_text(screen, "\033[0m\033[2J\033[H\033[?25h\033[?1049l");
-    /* A terminal that takes nothing must not keep the program from ending. */
-    if (poll(&wait, 1, 1000) > 0)
-        (void)screen_flush(screen);
+    if (!screen->entered)
+        return;
+    screen->entered = 0;
+    /* It is the other job's now, and tcsetattr would stop this one. */
+    if (in_background(screen))
+        return;
+    /* What the terminal has not taken yet is not needed any more. On a slow line it would keep
+     * the terminal from being ready for a long time. */
+    (void)ioctl_int(screen->out, DROP, DROP_OUTPUT);
+    while (done < sizeof restore - 1) {
+        struct pollfd wait = {screen->out, POLLOUT, 0};
+        ssize_t count = 0;
+        /* A terminal that takes nothing must not keep the program from ending. */
+        int ready = poll(&wait, 1, 1000);
+
+        if (ready > 0)
+            count = write(screen->out, restore + done, sizeof restore - 1 - done);
+        if (ready == 0 || ((ready < 0 || count < 0) && errno != EINTR && errno != EAGAIN))
+            break;
+        if (count > 0)
+            done += (size_t)count;
+    }
     /* Not TCSAFLUSH, which waits for such a terminal too. */
-    while (tcsetattr(screen->in, TCSANOW, &screen->before) != 0 && errno == EINTR)
+    while (!in_background(screen) && tcsetattr(screen->in, TCSANOW, &screen->before) != 0 &&
+           errno == EINTR)
         ;
 }
 
