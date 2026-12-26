@@ -13,11 +13,11 @@ Only verified facts, current state only: replace outdated text, do not add a log
 - **Implemented:** everything in [README.md](README.md)
 - **Missing:** no release and no published package
 - **Tests:** 2026-12-26, with the published SDK `sdk-2`, in
-  [CI](https://github.com/Slopinux/slopmatrix/actions/runs/51986882033) (x86_64, KVM) on `7828038`:
-  `make check` PASS (215 checks, normal and UBSan; analyzer; second build identical),
+  [CI](https://github.com/Slopinux/slopmatrix/actions/runs/52000568614) (x86_64, KVM) on `acf90f5`:
+  `make check` PASS (232 checks, normal and UBSan; analyzer; second build identical),
   `make run-tests` PASS, `make release` PASS. The recipe's commands, run on the host with a
   `slopcc` package built from `Slopinux/slopinux` at `c6769268`, give a program that passes the
-  same 215 checks. The recipe has not run in SPAM's sandbox.
+  same 232 checks. The recipe has not run in SPAM's sandbox.
 
 ## Known issues
 
