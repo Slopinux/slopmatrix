@@ -1,0 +1,221 @@
+#include "screen.h"
+
+#include <errno.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+/* A serial line has no size (0 by 0). The other end is taken for a classic terminal. */
+enum { DEFAULT_ROWS = 24, DEFAULT_COLS = 80, MOST = 1000 };
+/* TCFLSH and TCOFLUSH of ioctl_tty(2), which sloplibc does not have. */
+enum { DROP = 0x540b, DROP_OUTPUT = 1 };
+
+static const struct look blank = {' ', WHITE, 0};
+
+int screen_open(struct screen *screen, int in, int out, const volatile sig_atomic_t *stop)
+{
+    memset(screen, 0, sizeof *screen);
+    screen->in = in;
+    screen->out = out;
+    screen->stop = stop;
+    if (!isatty(out))
+        return -1;
+    return tcgetattr(in, &screen->before);
+}
+
+int screen_flush(struct screen *screen)
+{
+    size_t done = 0;
+
+    while (!screen->failed && done < screen->used) {
+        ssize_t count;
+
+        /* Before every write: the terminal may take nothing, and nothing would end the write if
+         * the signal came before it. During a write, the signal makes it return. */
+        if (*screen->stop != 0) {
+            screen->failed = 1;
+            break;
+        }
+        count = write(screen->out, screen->buffer + done, screen->used - done);
+        if (count >= 0) {
+            done += (size_t)count;
+        } else if (errno == EAGAIN) {
+            /* Another program made the terminal non-blocking. */
+            struct pollfd wait = {screen->out, POLLOUT, 0};
+
+            (void)poll(&wait, 1, -1);
+        } else if (errno != EINTR) {
+            screen->failed = 1;
+        }
+    }
+    screen->used = 0;
+    return screen->failed ? -1 : 0;
+}
+
+static void send(struct screen *screen, const char *text, size_t length)
+{
+    if (length > sizeof screen->buffer - screen->used)
+        (void)screen_flush(screen);
+    memcpy(screen->buffer + screen->used, text, length);
+    screen->used += length;
+}
+
+static void send_text(struct screen *screen, const char *text)
+{
+    send(screen, text, strlen(text));
+}
+
+static void forget(struct screen *screen)
+{
+    size_t count = (size_t)screen->rows * screen->cols;
+    size_t i;
+
+    for (i = 0; i < count; i++)
+        screen->shown[i] = blank;
+    screen->row = screen->rows;
+    screen->pen.ch = 0;
+    send_text(screen, "\033[0m\033[2J");
+}
+
+int screen_enter(struct screen *screen, int lock)
+{
+    struct termios raw = screen->before;
+
+    raw.c_iflag &= ~(tcflag_t)(IXON | ISTRIP);
+    raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO | IEXTEN);
+    if (lock)
+        raw.c_lflag &= ~(tcflag_t)ISIG;
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    /* If another job has the terminal, this stops the program until it is in the foreground, or
+     * until a signal ends it. */
+    while (tcsetattr(screen->in, TCSANOW, &raw) != 0)
+        if (errno != EINTR || *screen->stop != 0)
+            return -1;
+    screen->entered = 1;
+    screen->failed = 0;
+    screen->used = 0;
+    /* The alternate screen, where there is one, brings back what was shown before. */
+    send_text(screen, "\033[?1049h\033[?25l");
+    forget(screen);
+    return 0;
+}
+
+/* Whether another job of the shell has the terminal. Not if it is no job control terminal of this
+ * program, as with -t: then there is no foreground group to ask for. */
+static int in_background(const struct screen *screen)
+{
+    pid_t group = tcgetpgrp(screen->in);
+
+    return group >= 0 && group != getpgrp();
+}
+
+void screen_leave(struct screen *screen)
+{
+    static const char restore[] = "\033[0m\033[2J\033[H\033[?25h\033[?1049l";
+    size_t done = 0;
+
+    if (!screen->entered)
+        return;
+    screen->entered = 0;
+    /* It is the other job's now, and tcsetattr would stop this one. */
+    if (in_background(screen))
+        return;
+    /* What the terminal has not taken yet is not needed any more. On a slow line it would keep
+     * the terminal from being ready for a long time. */
+    (void)ioctl_int(screen->out, DROP, DROP_OUTPUT);
+    while (done < sizeof restore - 1) {
+        struct pollfd wait = {screen->out, POLLOUT, 0};
+        ssize_t count = 0;
+        /* A terminal that takes nothing must not keep the program from ending. */
+        int ready = poll(&wait, 1, 1000);
+
+        if (ready > 0)
+            count = write(screen->out, restore + done, sizeof restore - 1 - done);
+        if (ready == 0 || ((ready < 0 || count < 0) && errno != EINTR && errno != EAGAIN))
+            break;
+        if (count > 0)
+            done += (size_t)count;
+    }
+    /* Not TCSAFLUSH, which waits for such a terminal too. */
+    while (!in_background(screen) && tcsetattr(screen->in, TCSANOW, &screen->before) != 0 &&
+           errno == EINTR)
+        ;
+}
+
+static unsigned limit(unsigned value, unsigned otherwise)
+{
+    if (value == 0)
+        return otherwise;
+    return value < MOST ? value : MOST;
+}
+
+int screen_resize(struct screen *screen)
+{
+    struct winsize size = {0, 0, 0, 0};
+    struct look *shown;
+    unsigned rows, cols;
+
+    (void)ioctl(screen->out, TIOCGWINSZ, &size);
+    rows = limit(size.ws_row, DEFAULT_ROWS);
+    cols = limit(size.ws_col, DEFAULT_COLS);
+    if (rows == screen->rows && cols == screen->cols)
+        return 0;
+    shown = calloc((size_t)rows * cols, sizeof *shown);
+    if (shown == NULL)
+        return -1;
+    free(screen->shown);
+    screen->shown = shown;
+    screen->rows = rows;
+    screen->cols = cols;
+    forget(screen);
+    return 1;
+}
+
+static size_t utf8(uint32_t ch, char *out)
+{
+    if (ch < 0x80) {
+        out[0] = (char)ch;
+        return 1;
+    }
+    if (ch < 0x800) {
+        out[0] = (char)(0xc0 | (ch >> 6));
+        out[1] = (char)(0x80 | (ch & 63));
+        return 2;
+    }
+    out[0] = (char)(0xe0 | (ch >> 12));
+    out[1] = (char)(0x80 | ((ch >> 6) & 63));
+    out[2] = (char)(0x80 | (ch & 63));
+    return 3;
+}
+
+void screen_put(struct screen *screen, unsigned row, unsigned col, struct look look)
+{
+    struct look *shown = &screen->shown[(size_t)row * screen->cols + col];
+    char text[32] = "";
+
+    if (look.ch == ' ')
+        look = blank;
+    if (look.ch == shown->ch && look.color == shown->color && look.bold == shown->bold)
+        return;
+    *shown = look;
+    if (row != screen->row || col != screen->col)
+        send(screen, text,
+             (size_t)snprintf(text, sizeof text, "\033[%u;%uH", row + 1, col + 1));
+    /* A space looks the same in every colour. */
+    if (look.ch != ' ' && (screen->pen.ch == 0 || look.color != screen->pen.color ||
+                           look.bold != screen->pen.bold)) {
+        send(screen, text, (size_t)snprintf(text, sizeof text, "\033[0;%s3%um",
+                                            look.bold ? "1;" : "", look.color));
+        screen->pen = look;
+    }
+    send(screen, text, utf8(look.ch, text));
+    screen->row = row;
+    screen->col = col + 1;
+    /* Behind the last column terminals differ in where the cursor is. */
+    if (screen->col == screen->cols)
+        screen->row = screen->rows;
+}
