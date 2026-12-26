@@ -17,3 +17,14 @@
 - **Different on purpose:** a signal ends the program as that signal, after the terminal is
   restored, so that a script notices Ctrl-C.
 - **Why C:** the only input are arguments and single keys; C is the project's default.
+
+## slopmatrix-002 — Published in `dev`, then in `extra`
+
+- **Date:** 2026-12-26 · **Status:** decided; `diffiii` answered the agent's questions. Nothing is
+  published yet.
+- **Choice:**
+  1. The first release goes to the channel `dev`. Later the same signed files go to `extra`, not to
+     `core`, because no image has the program. That is the way of `slopfetch` (D-268 in
+     Slopinux/slopinux), so it also has its conditions: two releases were tested, with an update and
+     a rollback, and `slopcc`, which the recipe needs, is in `extra`.
+  2. `-f`, `-l` and `-x` stay left out (slopmatrix-001): they are errors, not options without effect.

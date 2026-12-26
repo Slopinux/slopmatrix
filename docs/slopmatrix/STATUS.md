@@ -28,5 +28,7 @@ Only verified facts, current state only: replace outdated text, do not add a log
 
 1. The first release, 0.1.0 (an owner; [CONTRIBUTING.md](../../CONTRIBUTING.md#release)).
 2. Then, in QEMU, install the package from the channel `dev` and build it from the recipe.
-3. Add slopmatrix to the
+3. A second release, tested with an update and a rollback, and then `extra`
+   ([slopmatrix-002](DECISIONS.md)).
+4. Add slopmatrix to the
    [table of repositories](https://github.com/Slopinux/slopinux/blob/main/docs/DECENTRALIZATION.md#the-repository-of-each-program).
