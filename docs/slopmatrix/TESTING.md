@@ -10,9 +10,9 @@ Shared rules, deadlines and quality gates:
   character stays in place, streams go down row by row, `-o` moves whole columns, `-a` gives them
   different speeds. It also covers every option, key and wrong argument, the colors and weights,
   the message, sizes from 1x1 to 121x40 and their change, job control, and that every way to end
-  gives the terminal back as it was, also when the terminal takes no output: then every signal and
-  key that ends or stops the program still has to work at once, and what was typed before Ctrl-C
-  or Ctrl-Z must not reach the shell. A stopped job that is
+  gives the terminal back as it was, also when the terminal takes no output: then every signal, also
+  from Ctrl-C and Ctrl-Z, still has to work at once, and what was typed before these keys must not
+  reach the shell. (`q` works only when the terminal takes output again.) A stopped job that is
   killed must leave the shell a usable terminal, keys that send a sequence are no commands in one
   piece or byte by byte, a signal between two writes must not be lost, and what the terminal showed
   before must stay, however soon the program ends. No session may switch the alternate screen on

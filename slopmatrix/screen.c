@@ -21,9 +21,9 @@ static const struct look blank = {' ', WHITE, 0};
 #define ALTERNATE_ON "\033[?1049h"
 #define ALTERNATE_OFF "\033[?1049l"
 #define RESTORE "\033[0m\033[2J\033[H\033[?25h" ALTERNATE_OFF
-/* More than what a pseudo-terminal (about 12 KB) or a serial line (4 KB) keeps waiting: when this
- * much was sent, the beginning has arrived. */
-enum { MOST_WAITING = 16384 };
+/* More than what a pseudo-terminal (20 KB, measured) or a serial line (4 KB) keeps waiting: when
+ * this much was sent, the beginning has arrived. */
+enum { MOST_WAITING = 32768 };
 
 int screen_open(struct screen *screen, int in, int out, const volatile sig_atomic_t *stop,
                 const volatile sig_atomic_t *pause)
