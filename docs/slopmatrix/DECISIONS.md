@@ -28,3 +28,16 @@
      Slopinux/slopinux), so it also has its conditions: two releases were tested, with an update and
      a rollback, and `slopcc`, which the recipe needs, is in `extra`.
   2. `-f`, `-l` and `-x` stay left out (slopmatrix-001): they are errors, not options without effect.
+
+## slopmatrix-003 — The recipe asks for `slopcc` from 0.1.1 to before 0.2.0
+
+- **Date:** 2026-12-27 · **Status:** proposed for review.
+- **Problem:** the recipe of 0.1.0 asks for any `slopcc`. It takes the C library from that package, and
+  0.2.0 will not have it any more (D-261 in Slopinux/slopinux). The recipe would then fail in the
+  middle of the build.
+- **Choice:** `slopcc@>=0.1.1,<0.2.0`, as D-277 there has it for the programs of the system. 0.1.1 is the
+  oldest version with which the recipe was tested. SPAM refuses any other before it fetches or runs
+  anything.
+- **Limits:** the recipe of 0.1.0 stays as it is, because a published version is never changed. When
+  the library has its own package `sloplibc`, the recipe takes it from there in a later release, and
+  the upper limit goes.
