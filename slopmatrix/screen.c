@@ -21,6 +21,8 @@ static const struct look blank = {' ', WHITE, 0};
 #define ALTERNATE_ON "\033[?1049h"
 #define ALTERNATE_OFF "\033[?1049l"
 #define RESTORE "\033[0m\033[2J\033[H\033[?25h" ALTERNATE_OFF
+/* Without clearing: for when the normal screen may be the one that is shown. */
+#define RESTORE_ONLY "\033[0m\033[?25h" ALTERNATE_OFF
 /* More than what a pseudo-terminal (20 KB, measured) or a serial line (4 KB) keeps waiting: when
  * this much was sent, the beginning has arrived. */
 enum { MOST_WAITING = 32768 };
@@ -162,25 +164,30 @@ static void send_last(int out, const char *text)
 /* Give back what the terminal shows. */
 static void leave_output(const struct screen *screen)
 {
-    struct pollfd now = {screen->out, POLLOUT, 0};
+    struct pollfd wait = {screen->out, POLLOUT, 0};
     /* Whether it is unknown if the alternate screen is on. */
-    int unknown = screen->sent > 0 && screen->sent < screen->switching;
+    int unknown = screen->sent < screen->switching;
+    int ready;
 
     if (screen->sent == 0 && !screen->alternate)
         return; /* it still shows what it did before */
     if (in_background(screen->out)) {
         /* Another job writes there, so clear and drop nothing. */
-        send_last(screen->out, "\033[0m\033[?25h" ALTERNATE_OFF);
+        send_last(screen->out, RESTORE_ONLY);
         return;
     }
-    /* On a slow line, what waits would keep the terminal from being ready for a long time. */
-    if (poll(&now, 1, 0) == 0) {
+    /* What waits could keep the terminal from being ready for a long time, so it is dropped. But
+     * not at once: after a short pause nothing has to be lost. */
+    do
+        ready = poll(&wait, 1, 500);
+    while (ready < 0 && errno == EINTR);
+    if (ready == 0) {
         (void)ioctl_int(screen->out, DROP, DROP_OUTPUT);
         unknown |= screen->sent < MOST_WAITING;
     }
-    /* The normal screen must not be cleared. Both at once: if the terminal takes nothing for too
-     * long, the second part must not come without the first. */
-    send_last(screen->out, unknown ? ALTERNATE_ON RESTORE : RESTORE);
+    /* To switch to the alternate screen first, so that this is the one that is cleared, would be
+     * wrong if it is on already. */
+    send_last(screen->out, unknown ? RESTORE_ONLY : RESTORE);
 }
 
 void screen_leave(struct screen *screen, int drop_keys)

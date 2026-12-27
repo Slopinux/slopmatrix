@@ -142,7 +142,6 @@ class Session:
     def __init__(self, *args, rows=24, cols=80, shell=False, source=None, earlier=b""):
         self.screen = Terminal(rows or 24, cols or 80)
         self.status = None
-        self.dropped = False  # the terminal was full, so the program may switch screens again
         go, ready = os.pipe()
         reports, report = os.pipe()
         orders, self.orders = os.pipe()
@@ -307,17 +306,20 @@ class Session:
     def __exit__(self, *_):
         self.close()
         check("the alternate screen is not switched on twice",
-              self.dropped or not self.screen.saved_twice, self.screen.saved_twice)
+              not self.screen.saved_twice, self.screen.saved_twice)
 
 
 def raining(screen):
     return len(screen.lit()) > screen.rows * screen.cols // 12
 
 
-def given_back(name, session):
-    """The terminal is as it was before, and empty."""
+def given_back(name, session, empty=True):
+    """The terminal is as it was before, and empty. Not empty if the program cannot know whether
+    the alternate screen is on: a terminal without one, as this one, then keeps what was drawn."""
     screen = session.screen
-    check(f"{name}: the screen is empty", not screen.lit(), screen.lit()[:5])
+    check(f"{name}: the screen is empty", not empty or not screen.lit(), screen.lit()[:5])
+    check(f"{name}: colour", (screen.color, screen.bold) == (7, False),
+          (screen.color, screen.bold))
     check(f"{name}: cursor and alternate screen", screen.modes == {25: True, 1049: False},
           screen.modes)
     now = termios.tcgetattr(session.master)
@@ -560,12 +562,11 @@ def test_ending():
         os.kill(session.pid, signal.SIGHUP)
         check("SIGHUP ends it", session.wait() == -signal.SIGHUP, session.status)
     with Session("-u0", "-o") as session:
-        session.dropped = True
         time.sleep(2)  # nobody reads, so the terminal is full
         os.kill(session.pid, signal.SIGTERM)
         check("a terminal that takes nothing does not keep it", session.ends_unread(DEADLINE))
         session.drain()
-        given_back("a full terminal", session)
+        given_back("a full terminal", session, empty=False)
 
 
 def test_signal_between_writes():
@@ -685,6 +686,55 @@ def test_terminal_that_becomes_full():
             check(f"{name}: it goes on", session.until(raining))
             session.press(b"q")
             check(f"{name}: q still ends it", session.wait() == 0, session.status)
+
+
+def test_terminal_that_becomes_full_early():
+    """Nobody reads any more after the first few KB. The switch to the alternate screen has arrived,
+    but the program cannot know that. It must not switch again, which every session checks."""
+    def take(session, amount):
+        while session.screen.received < amount:
+            session.screen.feed(os.read(session.master, amount - session.screen.received))
+
+    for amount in (256, 4096, 8192):
+        for name, key in (("SIGTERM", None), ("Ctrl-C", b"\x03")):
+            name = f"{name} after {amount} bytes"
+            with Session("-u0") as session:
+                take(session, amount)
+                time.sleep(0.5)
+                if key:
+                    session.press(key)
+                else:
+                    os.kill(session.pid, signal.SIGTERM)
+                check(f"{name} ends it", session.ends_unread(DEADLINE))
+                session.drain()
+                given_back(name, session, empty=False)
+    # A short pause, as on a slow line: nothing is lost then, so the screen is cleared. Several times,
+    # because the terminal sometimes has room for the last bytes.
+    for amount in (256, 1000, 2000, 4096, 6000, 8192):
+        with Session("-u0") as session:
+            take(session, amount)
+            time.sleep(0.3)
+            os.kill(session.pid, signal.SIGTERM)
+            time.sleep(0.2)
+            check("it ends after a short pause", session.wait() == -signal.SIGTERM, session.status)
+            given_back(f"a short pause after {amount} bytes", session)
+    # Stopped in the same way, it goes on in the alternate screen.
+    with Session("-u0", shell=True) as session:
+        take(session, 4096)
+        time.sleep(0.5)
+        session.press(b"\x1a")
+        report = session.report()
+        check("Ctrl-Z after 4096 bytes stops it", report[:1] == [b"stopped"], report)
+        session.drain()
+        given_back("Ctrl-Z after 4096 bytes", session, empty=False)
+        session.screen.clear()
+        session.order(b"f")
+        check("it goes on after that", session.until(raining))
+        check("it has the terminal again after that",
+              session.screen.modes == {25: False, 1049: True}, session.screen.modes)
+        session.press(b"q")
+        check("q ends it after that", session.wait() == 0, session.status)
+        given_back("q after that", session)
 
 
 def test_stopping():

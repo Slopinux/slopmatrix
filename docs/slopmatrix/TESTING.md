@@ -3,7 +3,7 @@
 Shared rules, deadlines and quality gates:
 [TESTING.md](https://github.com/Slopinux/slopinux/blob/main/docs/TESTING.md).
 
-- `make slopmatrix-test` and `make slopmatrix-ubsan-test` (part of `make check`) — 352 checks each,
+- `make slopmatrix-test` and `make slopmatrix-ubsan-test` (part of `make check`) — 449 checks each,
   of the normal build and of one with undefined-behaviour traps. `scripts/tests/slopmatrix-test.py`
   runs the program in pseudo-terminals and reads its output with a small terminal that refuses
   every unknown sequence. It records each change of a cell, so it checks how the rain moves: a
@@ -16,10 +16,12 @@ Shared rules, deadlines and quality gates:
   killed must leave the shell a usable terminal, keys that send a sequence are no commands in one
   piece or byte by byte, a signal between two writes must not be lost, and what the terminal showed
   before must stay, however soon the program ends. No session may switch the alternate screen on
-  twice, which breaks the shell in Vim's terminal. Some checks measure time, so they can fail on a
+  twice, which breaks the shell in Vim's terminal, wherever in the output the terminal stops
+  reading. Some checks measure time, so they can fail on a
   machine that is busy with something else.
 - Not tested automatically: that the program waits until a slow serial line has sent the output of
   earlier programs. A pseudo-terminal cannot show that, and the SDK's boot test has no slow line.
+  Also not that the terminal takes only a part of the switch to the alternate screen.
 - `tests/slopmatrix/boot.sl` (`make run-tests`) — runs it in a booted Slopinux in QEMU on the
   kernel's text console and reads `/dev/vcs1`: the message and the rain are there, SIGTERM ends it
   with status 143, and the console is empty afterwards.
