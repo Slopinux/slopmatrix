@@ -19,10 +19,9 @@ Only verified facts, current state only: replace outdated text, do not add a log
   `make run-tests` PASS, `make release` PASS. The recipe's commands, run on the host with the
   published `slopcc` 0.1.1, give a program that passes the same 352 checks.
 - **0.1.1, not released yet:** 2026-12-27, locally on x86_64 with KVM and the published SDK `sdk-3`: the
-  same three targets PASS, and the release files are those that `sdk-2` gives. In QEMU its recipe was
-  built in SPAM's sandbox with `slopcc` 0.1.1 from `dev`, the published 0.1.0 was updated to it and
-  rolled back, and `tests/slopmatrix/boot.sl` passed with the program from the recipe. The recipe was
-  also built with `slopcc` 0.1.2 from `dev`.
+  same three targets PASS, now with 449 checks. In QEMU its recipe was built in SPAM's sandbox with
+  `slopcc` 0.1.2 from `dev`, the published 0.1.0 was updated to it and rolled back, and
+  `tests/slopmatrix/boot.sl` passed with the program from the recipe.
 
 ## Known issues
 

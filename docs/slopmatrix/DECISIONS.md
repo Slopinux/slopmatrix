@@ -20,8 +20,8 @@
 
 ## slopmatrix-002 — Published in `dev`, then in `extra`
 
-- **Date:** 2026-12-26 · **Status:** decided; `diffiii` answered the agent's questions. Nothing is
-  published yet.
+- **Date:** 2026-12-26 · **Status:** decided; `diffiii` answered the agent's questions. 0.1.0 is
+  in `dev` since 2026-12-27.
 - **Choice:**
   1. The first release goes to the channel `dev`. Later the same signed files go to `extra`, not to
      `core`, because no image has the program. That is the way of `slopfetch` (D-268 in
@@ -35,9 +35,9 @@
 - **Problem:** the recipe of 0.1.0 asks for any `slopcc`. It takes the C library from that package, and
   0.2.0 will not have it any more (D-261 in Slopinux/slopinux). The recipe would then fail in the
   middle of the build.
-- **Choice:** `slopcc@>=0.1.1,<0.2.0`, as D-277 there has it for the programs of the system. 0.1.1 is the
-  oldest version with which the recipe was tested. SPAM refuses any other before it fetches or runs
-  anything.
+- **Choice:** `slopcc@>=0.1.1,<0.2.0`. The upper limit is that of D-277 there. Its lower limit is 0.1.2,
+  because those programs need `slop_write_all`; this one does not use it, and 0.1.1 is the oldest
+  version with which the recipe was tested. SPAM refuses any other before it fetches or runs anything.
 - **Limits:** the recipe of 0.1.0 stays as it is, because a published version is never changed. When
   the library has its own package `sloplibc`, the recipe takes it from there in a later release, and
   the upper limit goes.
