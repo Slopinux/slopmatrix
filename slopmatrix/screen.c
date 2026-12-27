@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 
 /* A serial line has no size (0 by 0). The other end is taken for a classic terminal. */
@@ -26,6 +27,14 @@ static const struct look blank = {' ', WHITE, 0};
 /* More than what a pseudo-terminal (20 KB, measured) or a serial line (4 KB) keeps waiting: when
  * this much was sent, the beginning has arrived. */
 enum { MOST_WAITING = 32768 };
+
+long milliseconds(void)
+{
+    struct timespec now = {0, 0};
+
+    (void)clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
 
 int screen_open(struct screen *screen, int in, int out, const volatile sig_atomic_t *stop,
                 const volatile sig_atomic_t *pause)
@@ -139,24 +148,36 @@ static int in_background(int terminal)
     return group >= 0 && group != getpgrp();
 }
 
+/* Whether the terminal takes output before `end`. A signal does not put that off: Ctrl-C may be
+ * held down. */
+static int takes_output(int out, long end)
+{
+    struct pollfd wait = {out, POLLOUT, 0};
+    long left;
+    int ready;
+
+    do {
+        left = end - milliseconds();
+        ready = poll(&wait, 1, left > 0 ? (int)left : 0);
+    } while (ready < 0 && errno == EINTR && left > 0);
+    return ready > 0;
+}
+
 /* Send this, but do not wait long: a terminal that takes nothing must not keep the program from
  * ending. */
 static void send_last(int out, const char *text)
 {
+    long end = milliseconds() + 2000;
     size_t left = strlen(text);
 
-    while (left > 0) {
-        struct pollfd wait = {out, POLLOUT, 0};
-        ssize_t count = 0;
-        int ready = poll(&wait, 1, 2000);
+    while (left > 0 && takes_output(out, end)) {
+        ssize_t count = write(out, text, left);
 
-        if (ready > 0)
-            count = write(out, text, left);
-        if (ready == 0 || ((ready < 0 || count < 0) && errno != EINTR && errno != EAGAIN))
-            return;
         if (count > 0) {
             text += count;
             left -= (size_t)count;
+        } else if (count < 0 && errno != EINTR && errno != EAGAIN) {
+            return;
         }
     }
 }
@@ -164,10 +185,8 @@ static void send_last(int out, const char *text)
 /* Give back what the terminal shows. */
 static void leave_output(const struct screen *screen)
 {
-    struct pollfd wait = {screen->out, POLLOUT, 0};
     /* Whether it is unknown if the alternate screen is on. */
     int unknown = screen->sent < screen->switching;
-    int ready;
 
     if (screen->sent == 0 && !screen->alternate)
         return; /* it still shows what it did before */
@@ -178,10 +197,7 @@ static void leave_output(const struct screen *screen)
     }
     /* What waits could keep the terminal from being ready for a long time, so it is dropped. But
      * not at once: after a short pause nothing has to be lost. */
-    do
-        ready = poll(&wait, 1, 500);
-    while (ready < 0 && errno == EINTR);
-    if (ready == 0) {
+    if (!takes_output(screen->out, milliseconds() + 500)) {
         (void)ioctl_int(screen->out, DROP, DROP_OUTPUT);
         unknown |= screen->sent < MOST_WAITING;
     }

@@ -662,6 +662,35 @@ def test_terminal_that_becomes_full():
         check("it ends when the output stands still", session.ends_unread(DEADLINE))
         session.drain()
         given_back("output that stood still", session)
+    # Who wants it to end does not press the key only once. Each wait for the terminal still has to
+    # end in its time: half a second, and 2 s if the terminal does not even take the last bytes.
+    for name, key, every, stopped, most in (("held Ctrl-C", b"\x03", 0.05, False, 1.5),
+                                            ("SIGTERM again and again", None, 0.2, False, 1.5),
+                                            ("SIGTERM to output that stands still", None, 0.4, True,
+                                             3.5)):
+        with Session("-u0") as session:
+            fill(session)
+            slave = os.open(os.ptsname(session.master), os.O_RDWR | os.O_NOCTTY)
+            if stopped:
+                termios.tcflow(slave, termios.TCOOFF)
+            begin = time.monotonic()
+            while session.status is None and time.monotonic() < begin + most:
+                if key:
+                    session.press(key)
+                else:
+                    os.kill(session.pid, signal.SIGTERM)
+                session.ends_unread(every)
+            took = time.monotonic() - begin
+            check(f"{name} ends it", session.status == (-signal.SIGINT if key else -signal.SIGTERM),
+                  f"{session.status} after {took:.2f} s")
+            check(f"{name}: the terminal's attributes are back",
+                  termios.tcgetattr(session.master) == session.before)
+            if stopped:
+                termios.tcflow(slave, termios.TCOON)
+            os.close(slave)
+            session.drain()
+            if not stopped:
+                given_back(name, session)
     # What was typed for the program must not become a command of the shell.
     with Session("-u0", shell=True) as session:
         fill(session)

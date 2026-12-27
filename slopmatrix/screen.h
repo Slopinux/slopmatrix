@@ -37,6 +37,8 @@ struct screen {
     char buffer[4096];
 };
 
+/* The time since some moment, for measuring. */
+long milliseconds(void);
 /* Read the terminal's attributes. Returns 0, or -1 with errno set if it is none. */
 int screen_open(struct screen *screen, int in, int out, const volatile sig_atomic_t *stop,
                 const volatile sig_atomic_t *pause);

@@ -323,14 +323,6 @@ static void draw(struct screen *screen, const struct rain *rain, const struct op
         }
 }
 
-static long milliseconds(void)
-{
-    struct timespec now = {0, 0};
-
-    (void)clock_gettime(CLOCK_MONOTONIC, &now);
-    return now.tv_sec * 1000 + now.tv_nsec / 1000000;
-}
-
 /* Wait for the next frame and handle the keys that are pressed until then. Returns 1 to quit. */
 static int wait_frame(const struct screen *screen, struct options *options,
                       enum sequence *sequence)

@@ -3,7 +3,7 @@
 Shared rules, deadlines and quality gates:
 [TESTING.md](https://github.com/Slopinux/slopinux/blob/main/docs/TESTING.md).
 
-- `make slopmatrix-test` and `make slopmatrix-ubsan-test` (part of `make check`) — 449 checks each,
+- `make slopmatrix-test` and `make slopmatrix-ubsan-test` (part of `make check`) — 466 checks each,
   of the normal build and of one with undefined-behaviour traps. `scripts/tests/slopmatrix-test.py`
   runs the program in pseudo-terminals and reads its output with a small terminal that refuses
   every unknown sequence. It records each change of a cell, so it checks how the rain moves: a
@@ -11,10 +11,10 @@ Shared rules, deadlines and quality gates:
   different speeds. It also covers every option, key and wrong argument, the colors and weights,
   the message, sizes from 1x1 to 121x40 and their change, job control, and that every way to end
   gives the terminal back as it was, also when the terminal takes no output: then every signal, also
-  from Ctrl-C and Ctrl-Z, still has to work at once, and what was typed before these keys must not
-  reach the shell. (`q` works only when the terminal takes output again.) A stopped job that is
-  killed must leave the shell a usable terminal, keys that send a sequence are no commands in one
-  piece or byte by byte, a signal between two writes must not be lost, and what the terminal showed
+  from Ctrl-C and Ctrl-Z, still has to work at once, also when it comes again and again, as with a held
+  key, and what was typed before these keys must not reach the shell. (`q` works only when the
+  terminal takes output again.) A stopped job that is killed must leave the shell a usable terminal,
+  keys that send a sequence are no commands in one piece or byte by byte, a signal between two writes must not be lost, and what the terminal showed
   before must stay, however soon the program ends. No session may switch the alternate screen on
   twice, which breaks the shell in Vim's terminal, wherever in the output the terminal stops
   reading. Some checks measure time, so they can fail on a
