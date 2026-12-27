@@ -11,12 +11,16 @@ Only verified facts, current state only: replace outdated text, do not add a log
 
 - **State:** SYSTEM-TESTED
 - **Implemented:** everything in [README.md](README.md)
-- **Missing:** no release and no published package
+- **Published:** 0.1.0 in the channel `dev` since 2026-12-27, also as a recipe. An ordinary user
+  installed it from there in QEMU and built it from the recipe with `slopcc` 0.1.1.
 - **Tests:** 2026-12-26, with the published SDK `sdk-2`, in
   [CI](https://github.com/Slopinux/slopmatrix/actions/runs/52020588882) (x86_64, KVM) on `905fe80`:
   `make check` PASS (352 checks, normal and UBSan; analyzer; second build identical),
   `make run-tests` PASS, `make release` PASS. The recipe's commands, run on the host with the
-  published `slopcc` 0.1.1, give a program that passes the same 352 checks. The recipe has not run in SPAM's sandbox.
+  published `slopcc` 0.1.1, give a program that passes the same 352 checks.
+- **0.1.1, not released yet:** 2026-12-27, locally on x86_64 with KVM: the same three targets PASS. In
+  QEMU its recipe was built in SPAM's sandbox with `slopcc` 0.1.1 from `dev`, the published 0.1.0 was
+  updated to it and rolled back, and `tests/slopmatrix/boot.sl` passed with the program from the recipe.
 
 ## Known issues
 
@@ -27,9 +31,9 @@ Only verified facts, current state only: replace outdated text, do not add a log
 
 ## Next tasks
 
-1. The first release, 0.1.0 (an owner; [CONTRIBUTING.md](../../CONTRIBUTING.md#release)).
-2. Then, in QEMU, install the package from the channel `dev` and build it from the recipe.
-3. A second release, tested with an update and a rollback, and then `extra`
-   ([slopmatrix-002](DECISIONS.md)).
-4. Add slopmatrix to the
-   [table of repositories](https://github.com/Slopinux/slopinux/blob/main/docs/DECENTRALIZATION.md#the-repository-of-each-program).
+1. The release 0.1.1 (an owner; [CONTRIBUTING.md](../../CONTRIBUTING.md#release)). It brings the
+   fixes of [#3](https://github.com/Slopinux/slopmatrix/pull/3).
+2. Then, in QEMU, update 0.1.0 to it from the channel `dev` and roll back.
+3. Then `extra`, when `slopcc` is there ([slopmatrix-002](DECISIONS.md)).
+4. Before `slopcc` 0.2.0: take the C library from the package `sloplibc`
+   ([slopmatrix-003](DECISIONS.md)).
