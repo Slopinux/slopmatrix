@@ -54,6 +54,11 @@ Ctrl-C.
   UTF-8 for `-c` and `-m`. `TERM` is not read. The Linux console and slopgfx's terminal know all
   sequences it needs, and ignore the one for the alternate screen if they have none; the screen
   is then empty afterwards.
+- If the terminal stops reading soon after the start and the program is ended then, it cannot know
+  whether the alternate screen is on. After half a second it gives the cursor, the color and the
+  normal screen back and clears nothing. A terminal without an alternate screen then still shows
+  the rain, and if output from before the start was also still waiting, the prompt can be in the
+  wrong row.
 - Every frame sends only the cells that changed.
 - It follows a change of the window's size and starts with an empty screen then. A terminal that
   reports no size, such as a serial line, is taken for 80 by 24. At most 1000 rows and columns

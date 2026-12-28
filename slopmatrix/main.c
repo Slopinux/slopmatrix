@@ -323,14 +323,6 @@ static void draw(struct screen *screen, const struct rain *rain, const struct op
         }
 }
 
-static long milliseconds(void)
-{
-    struct timespec now = {0, 0};
-
-    (void)clock_gettime(CLOCK_MONOTONIC, &now);
-    return now.tv_sec * 1000 + now.tv_nsec / 1000000;
-}
-
 /* Wait for the next frame and handle the keys that are pressed until then. Returns 1 to quit. */
 static int wait_frame(const struct screen *screen, struct options *options,
                       enum sequence *sequence)
@@ -373,7 +365,7 @@ static int run(struct screen *screen, struct rain *rain, struct options *options
 
         if (suspended) {
             suspended = 0;
-            screen_leave(screen);
+            screen_leave(screen, 1);
             handle(SIGTSTP, SIG_DFL);
             (void)raise(SIGTSTP); /* stops here until SIGCONT */
             handle(SIGTSTP, on_signal);
@@ -397,6 +389,8 @@ static int run(struct screen *screen, struct rain *rain, struct options *options
         if (screen_flush(screen) != 0) {
             if (ended != 0)
                 break;
+            if (suspended)
+                continue;
             errno = EIO;
             return -1;
         }
@@ -426,7 +420,7 @@ int main(int argc, char **argv)
             return 1;
         }
     }
-    if (screen_open(&screen, in, out, &ended) != 0) {
+    if (screen_open(&screen, in, out, &ended, &suspended) != 0) {
         (void)fprintf(stderr, "slopmatrix: %s\n",
                       options.tty != NULL ? "this is not a terminal"
                                           : "standard input and output must be a terminal");
@@ -445,7 +439,8 @@ int main(int argc, char **argv)
 
     status = run(&screen, &rain, &options);
     problem = errno;
-    screen_leave(&screen);
+    /* What was typed before Ctrl-C or Ctrl-\ was for this program, not for the shell. */
+    screen_leave(&screen, ended == SIGINT || ended == SIGQUIT);
     if (status != 0) {
         (void)fprintf(stderr, "slopmatrix: %s\n", strerror(problem));
         return 1;

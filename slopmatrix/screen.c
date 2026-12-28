@@ -6,12 +6,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 
 /* A serial line has no size (0 by 0). The other end is taken for a classic terminal. */
 enum { DEFAULT_ROWS = 24, DEFAULT_COLS = 80, MOST = 1000 };
-/* TCFLSH and TCOFLUSH of ioctl_tty(2), which sloplibc does not have. */
-enum { DROP = 0x540b, DROP_OUTPUT = 1 };
+/* TCFLSH, TCIFLUSH and TCOFLUSH of ioctl_tty(2), which sloplibc does not have. */
+enum { DROP = 0x540b, DROP_INPUT = 0, DROP_OUTPUT = 1 };
 
 static const struct look blank = {' ', WHITE, 0};
 
@@ -20,13 +21,29 @@ static const struct look blank = {' ', WHITE, 0};
  * those of the shell. */
 #define ALTERNATE_ON "\033[?1049h"
 #define ALTERNATE_OFF "\033[?1049l"
+#define RESTORE "\033[0m\033[2J\033[H\033[?25h" ALTERNATE_OFF
+/* Without clearing: for when the normal screen may be the one that is shown. */
+#define RESTORE_ONLY "\033[0m\033[?25h" ALTERNATE_OFF
+/* More than what a pseudo-terminal (20 KB, measured) or a serial line (4 KB) keeps waiting: when
+ * this much was sent, the beginning has arrived. */
+enum { MOST_WAITING = 32768 };
 
-int screen_open(struct screen *screen, int in, int out, const volatile sig_atomic_t *stop)
+long milliseconds(void)
+{
+    struct timespec now = {0, 0};
+
+    (void)clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+int screen_open(struct screen *screen, int in, int out, const volatile sig_atomic_t *stop,
+                const volatile sig_atomic_t *pause)
 {
     memset(screen, 0, sizeof *screen);
     screen->in = in;
     screen->out = out;
     screen->stop = stop;
+    screen->pause = pause;
     if (!isatty(out))
         return -1;
     return tcgetattr(in, &screen->before);
@@ -41,7 +58,7 @@ int screen_flush(struct screen *screen)
 
         /* Before every write: the terminal may take nothing, and nothing would end the write if
          * the signal came before it. During a write, the signal makes it return. */
-        if (*screen->stop != 0) {
+        if (*screen->stop != 0 || *screen->pause != 0) {
             screen->failed = 1;
             break;
         }
@@ -96,6 +113,10 @@ int screen_enter(struct screen *screen, int lock)
 
     raw.c_iflag &= ~(tcflag_t)(IXON | ISTRIP);
     raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO | IEXTEN);
+    /* Otherwise the kernel drops what waits when Ctrl-C or Ctrl-Z is typed, and leave_output could
+     * not know that the switch to the alternate screen may be lost. It would drop the typed keys
+     * too: screen_leave does that. */
+    raw.c_lflag |= NOFLSH;
     if (lock)
         raw.c_lflag &= ~(tcflag_t)ISIG;
     raw.c_cc[VMIN] = 1;
@@ -127,24 +148,36 @@ static int in_background(int terminal)
     return group >= 0 && group != getpgrp();
 }
 
+/* Whether the terminal takes output before `end`. A signal does not put that off: Ctrl-C may be
+ * held down. */
+static int takes_output(int out, long end)
+{
+    struct pollfd wait = {out, POLLOUT, 0};
+    long left;
+    int ready;
+
+    do {
+        left = end - milliseconds();
+        ready = poll(&wait, 1, left > 0 ? (int)left : 0);
+    } while (ready < 0 && errno == EINTR && left > 0);
+    return ready > 0;
+}
+
 /* Send this, but do not wait long: a terminal that takes nothing must not keep the program from
  * ending. */
 static void send_last(int out, const char *text)
 {
+    long end = milliseconds() + 2000;
     size_t left = strlen(text);
 
-    while (left > 0) {
-        struct pollfd wait = {out, POLLOUT, 0};
-        ssize_t count = 0;
-        int ready = poll(&wait, 1, 1000);
+    while (left > 0 && takes_output(out, end)) {
+        ssize_t count = write(out, text, left);
 
-        if (ready > 0)
-            count = write(out, text, left);
-        if (ready == 0 || ((ready < 0 || count < 0) && errno != EINTR && errno != EAGAIN))
-            return;
         if (count > 0) {
             text += count;
             left -= (size_t)count;
+        } else if (count < 0 && errno != EINTR && errno != EAGAIN) {
+            return;
         }
     }
 }
@@ -152,29 +185,28 @@ static void send_last(int out, const char *text)
 /* Give back what the terminal shows. */
 static void leave_output(const struct screen *screen)
 {
-    struct pollfd now = {screen->out, POLLOUT, 0};
     /* Whether it is unknown if the alternate screen is on. */
-    int unknown = screen->sent > 0 && screen->sent < screen->switching;
+    int unknown = screen->sent < screen->switching;
 
     if (screen->sent == 0 && !screen->alternate)
         return; /* it still shows what it did before */
     if (in_background(screen->out)) {
         /* Another job writes there, so clear and drop nothing. */
-        send_last(screen->out, "\033[0m\033[?25h" ALTERNATE_OFF);
+        send_last(screen->out, RESTORE_ONLY);
         return;
     }
-    /* On a slow line, what waits would keep the terminal from being ready for a long time. */
-    if (poll(&now, 1, 0) == 0) {
+    /* What waits could keep the terminal from being ready for a long time, so it is dropped. But
+     * not at once: after a short pause nothing has to be lost. */
+    if (!takes_output(screen->out, milliseconds() + 500)) {
         (void)ioctl_int(screen->out, DROP, DROP_OUTPUT);
-        unknown = 1;
+        unknown |= screen->sent < MOST_WAITING;
     }
-    /* The normal screen must not be cleared. */
-    if (unknown)
-        send_last(screen->out, ALTERNATE_ON);
-    send_last(screen->out, "\033[0m\033[2J\033[H\033[?25h" ALTERNATE_OFF);
+    /* To switch to the alternate screen first, so that this is the one that is cleared, would be
+     * wrong if it is on already. */
+    send_last(screen->out, unknown ? RESTORE_ONLY : RESTORE);
 }
 
-void screen_leave(struct screen *screen)
+void screen_leave(struct screen *screen, int drop_keys)
 {
     struct sigaction ignore, before;
 
@@ -185,6 +217,9 @@ void screen_leave(struct screen *screen)
     memset(&ignore, 0, sizeof ignore);
     ignore.sa_handler = SIG_IGN;
     (void)sigaction(SIGTTOU, &ignore, &before);
+    /* First, so that what is typed from now on is kept. */
+    if (drop_keys && !in_background(screen->in))
+        (void)ioctl_int(screen->in, DROP, DROP_INPUT);
     leave_output(screen);
     /* Not TCSAFLUSH, which waits for a terminal that takes nothing. */
     if (!in_background(screen->in))
