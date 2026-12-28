@@ -17,7 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "0.1.0"
+#define VERSION "0.1.1"
 
 enum { SLOWEST = 10, DELAY_MS = 10 };
 enum { BOLD_NONE, BOLD_RANDOM, BOLD_ALL };
