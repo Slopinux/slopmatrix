@@ -41,3 +41,5 @@
 - **Limits:** the recipe of 0.1.0 stays as it is, because a published version is never changed. When
   the library has its own package `sloplibc`, the recipe takes it from there in a later release, and
   the upper limit goes.
+- **Since 0.1.2** the recipe asks for `slopcc@>=0.1.1` and `sloplibc`, so it works with every `slopcc`, also
+  with 0.2.0 without the library.
